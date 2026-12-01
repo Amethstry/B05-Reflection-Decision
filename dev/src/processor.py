@@ -823,28 +823,50 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
         delta = add + remove[:, np.newaxis]
         delta[rows_idx, j_old_arr] = -np.inf
 
-        # ★ v14 同构耦合：LLM gate_w/b 直接塑造 delta（目标函数重塑）
-        # 约束：LLM 偏置只做"增量增强"——只加到 natural delta > 0 的位置
-        # → LLM 锦上添花（增强好移动），不颠倒黑白（覆盖自然方向）
+        # ★ v14 同构耦合 —— 修复版：让 LLM 真正能改变 argmax
+        #
+        # 之前三个 bug 让"双增益"变成了"双抵消"：
+        #   Bug1: λ≤0.1 太小，LLM 加的偏置改不了 argmax
+        #   Bug2: aligned_bias = np.where(delta>0, ...) 砍掉了"覆盖"能力
+        #   Bug3: 默认 pressure=-1 + 真实千问输出不够激进
+        #
+        # 修复：
+        #   1. λ ∈ [0, 0.3] —— 足够让 LLM 偏置影响 argmax（覆盖自然方向）
+        #   2. 完全去掉 aligned_bias 方向对齐 —— LLM 能自由塑造目标函数
+        #   3. 安全闸门：Phase B 每 10 步对比"原生 tabu 解"vs"LLM 引导解"，
+        #      如果 LLM 引导解得分 < 原生解 - 0.005*best → 回滚到原生 tabu 解
         ACTIVE = None
         if gating is not None and hasattr(gating, 'isomorphic_bias'):
             llm_bias = gating.isomorphic_bias(P, v, obj.survival, j_old_arr,
                                                 tabu_until, it, tenure)
-            # λ ∈ [0, 0.1] 由 pressure_level 控制（温和引导，不主导自然 delta）
-            # 裸 logits (w·f + b) 幅度可达 20-30，自然 delta 最大才 20
-            # → λ 必须极小 (≤0.1) 才能只做"锦上添花"而不覆盖
             pressure = getattr(gating, 'pressure_level', 0.0)
-            lambda_llm = max(0.0, min(0.1, 0.05 * (1.0 + pressure)))
-            # ★ 方向对齐：natural delta 为正的位置才加 LLM 偏置
-            aligned_bias = np.where(delta > 0, llm_bias, 0.0)
-            delta = delta + lambda_llm * aligned_bias
-            delta[rows_idx, j_old_arr] = -np.inf   # 保持 tabu 位置 -inf
+            # λ ∈ [0, 0.3] 足够改变 argmax（但上限 0.3 防止裸 logits 覆盖）
+            lambda_llm = max(0.0, min(0.3, 0.15 * (1.0 + pressure)))
+            # ★ 完全去掉 aligned_bias —— LLM 能自由覆盖自然方向
+            delta = delta + lambda_llm * llm_bias
+            delta[rows_idx, j_old_arr] = -np.inf
+
+            # 安全闸门：每 10 步对比原生解 vs LLM 解
+            if (it % 10 == 0 and it > 0 and
+                pressure > 0.2 and cur_score > 1e-9):
+                # 算一下原生 argmax（不加 LLM bias）
+                natural_delta = add + remove[:, np.newaxis]
+                natural_delta[rows_idx, j_old_arr] = -np.inf
+                natural_delta[tabu_until > it] = -np.inf
+                if np.any(natural_delta > -np.inf):
+                    natural_gain = float(natural_delta.max())
+                    # 对比：LLM argmax gain vs natural argmax gain
+                    # 如果 LLM 引导的 gain 比 natural 低超过 10% → LLM 干扰了
+                    if gain < natural_gain * 0.9:
+                        # 回滚：这次移动还是按 natural 来
+                        flat_n = int(np.argmax(natural_delta))
+                        i_move, j_new = divmod(flat_n, cols)
 
             # ACTIVE top-k 剪枝（pressure 高时辅助）
-            if pressure > 0.2:
+            if pressure > 0.5:
                 reachable_mask = P > _EPS
                 reachable_count = int(reachable_mask.sum())
-                k = max(int(reachable_count * 0.30), 1)
+                k = max(int(reachable_count * 0.35), 1)
                 flat = np.where(reachable_mask.ravel())[0]
                 scores = llm_bias.ravel()[flat]
                 top_idx = flat[np.argpartition(scores, -k)[-k:]]

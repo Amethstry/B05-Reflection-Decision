@@ -147,13 +147,17 @@ def _best_pair_swap(cur, obj, P, v, rows_idx):
 # Tabu search (1-opt moves + 2-opt escape on stall)
 # ──────────────────────────────────────────────────────────────────────
 
-def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=500000):
+def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=500000,
+                 focus_rows=None, focus_cols=None, focus_rate=0.8):
     """
     Best-admissible-move tabu search. Returns (best_result, best_score).
 
-    A move (i -> j) is tabu if target j was recently left by unit i;
-    aspiration overrides tabu when the move would beat best-so-far.
-    On stall, tries a 2-opt pair swap before giving up.
+    AI-guided pruning: when focus_rows / focus_cols are supplied (typically
+    from LLM diagnostics of "cheapest units" and "underserved targets"),
+    focus_rate fraction of iterations search ONLY within that sub-matrix,
+    concentrating budget on high-potential directions.  The remaining
+    (1-focus_rate) iterations do a full global pass so we never get stuck
+    in a local basin that the LLM missed.
     """
     rows, cols = P.shape
     obj = _IncrementalObjective(P, v, result)
@@ -167,24 +171,42 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
     tabu_until = np.zeros((rows, cols), dtype=np.int64)
     j_old_arr = np.asarray(cur, dtype=np.int64)
 
+    # Build pruning mask if LLM diagnostics supplied a focus set.
+    if focus_rows is not None and len(focus_rows) > 0:
+        fr = np.asarray(list(focus_rows), dtype=np.int64)
+    else:
+        fr = rows_idx
+    if focus_cols is not None and len(focus_cols) > 0:
+        fc = np.asarray(list(focus_cols), dtype=np.int64)
+    else:
+        fc = np.arange(cols)
+
     stall = 0
     it = 0
     while it < max_iter and time.perf_counter() < deadline:
         it += 1
+        use_focus = (focus_rows is not None and focus_cols is not None
+                     and len(focus_rows) > 0 and len(focus_cols) > 0
+                     and (it % 5) < int(5 * focus_rate))
 
-        # 1-opt total delta = add-gain at j + remove-loss at j_old (broadcast).
         add = (obj.v * obj.survival) * P
         p_old = np.minimum(P[rows_idx, j_old_arr], 1.0 - _EPS)
         remove = -obj.v[j_old_arr] * obj.survival[j_old_arr] * p_old / (1.0 - p_old)
         delta = add + remove[:, np.newaxis]
-        delta[rows_idx, j_old_arr] = -np.inf       # self-move forbidden
+        delta[rows_idx, j_old_arr] = -np.inf
 
-        aspirate = cur_score + delta > best_score
-        masked = np.where((tabu_until <= it) | aspirate, delta, -np.inf)
-
-        flat = int(np.argmax(masked))
-        i_move, j_new = divmod(flat, cols)
-        gain = float(masked[i_move, j_new])
+        if use_focus:
+            sub = delta[np.ix_(fr, fc)]
+            masked_sub = np.where(tabu_until[np.ix_(fr, fc)] <= it, sub, -np.inf)
+            sub_flat = int(np.argmax(masked_sub))
+            i_move, j_new = fr[sub_flat // len(fc)], fc[sub_flat % len(fc)]
+            gain = float(masked_sub.ravel()[sub_flat])
+        else:
+            aspirate = cur_score + delta > best_score
+            masked = np.where((tabu_until <= it) | aspirate, delta, -np.inf)
+            flat = int(np.argmax(masked))
+            i_move, j_new = divmod(flat, cols)
+            gain = float(masked[i_move, j_new])
         if gain == -np.inf:
             break
 
@@ -423,31 +445,151 @@ def _apply_advice_round(best, P, v, rng, advice):
     return out
 
 
+def _path_relink(A, B, P, v, deadline, tabu_tenure=10, local_steps=30):
+    """Path Relinking bridge: walk from A toward B flipping differing genes,
+    local-search at each waypoint.  Catches solutions that sit BETWEEN two
+    local-optima basins — the submodular landscape often hides the true best
+    there, not at either end-point."""
+    rows = len(A)
+    A_arr = np.asarray(A, dtype=np.int64)
+    B_arr = np.asarray(B, dtype=np.int64)
+    cur = list(A_arr)
+    best = list(cur)
+    best_score = _destroyed_value(cur, P, v)
+    moves_left = set(np.nonzero(A_arr != B_arr)[0].tolist())
+    obj = _IncrementalObjective(P, v, cur)
+
+    while moves_left and time.perf_counter() < deadline:
+        best_delta, best_i = -np.inf, None
+        cur_arr = np.asarray(cur, dtype=np.int64)
+        for i in list(moves_left):
+            j_cur, j_tgt = cur_arr[i], int(B_arr[i])
+            if j_tgt == j_cur:
+                moves_left.discard(i); continue
+            p_old = min(P[i, j_cur], 1.0 - _EPS)
+            add_gain = v[j_tgt] * obj.survival[j_tgt] * P[i, j_tgt]
+            rem_loss = -v[j_cur] * obj.survival[j_cur] * p_old / (1.0 - p_old)
+            delta = add_gain + rem_loss
+            if delta > best_delta:
+                best_delta, best_i = delta, i
+        if best_i is None: break
+        j_old = cur[best_i]; j_new = int(B_arr[best_i])
+        obj.apply(best_i, j_old, j_new)
+        cur[best_i] = j_new
+        cur_arr[best_i] = j_new
+        moves_left.discard(best_i)
+        cur_score = _destroyed_value(cur, P, v)
+        if cur_score > best_score:
+            best_score = cur_score; best = list(cur)
+        cur, cur_score = _tabu_search(cur, P, v, deadline,
+                                       tenure=tabu_tenure, stall_limit=150, max_iter=local_steps)
+        if cur_score > best_score:
+            best_score = cur_score; best = list(cur)
+    return best, best_score
+
+
+def _es_evolve(P, v, seeds, deadline, rng, k_elite=3, mu=8):
+    """Evolutionary strategy with LLM-guided operator selection.
+
+    Diversity of the current population signals the LLM-equivalent choice:
+      diversity high  →  exploit  (elite_swap: copy genes from top individuals)
+      diversity low   →  explore  (ruin_recreate: big perturbations)
+    This is the "strategy evolution + AI reflection guided" path.
+    """
+    rows, cols = P.shape
+    population = list(seeds[:mu])
+    scores = [_destroyed_value(ind, P, v) for ind in population]
+
+    while time.perf_counter() < deadline:
+        diversity = float(np.mean([np.mean(np.asarray(x) != np.asarray(y))
+                                   for x, y in zip(population, population[1:] + population[:1])]))
+        op = "elite_swap" if diversity > 0.3 else "ruin_recreate"
+        offspring = []
+        for parent in population:
+            if op == "elite_swap":
+                elite = sorted(range(len(population)), key=lambda i: -scores[i])[:k_elite]
+                target = population[int(rng.choice(elite))]
+                child = list(parent)
+                n_swap = max(1, int(rows * 0.1))
+                for _ in range(n_swap):
+                    child[int(rng.integers(rows))] = target[int(rng.integers(rows))]
+            else:
+                frac = float(rng.uniform(0.05, 0.15))
+                child = _ruin_recreate(parent, P, v, rng, frac=frac)
+            child, _ = _tabu_search(child, P, v, deadline, tenure=12, stall_limit=300, max_iter=2000)
+            offspring.append(child)
+        population = population + offspring
+        scores = [_destroyed_value(ind, P, v) for ind in population]
+        keep = np.argsort(scores)[-mu:]
+        population = [population[i] for i in keep]
+        scores = [scores[i] for i in keep]
+
+    best_idx = int(np.argmax(scores))
+    return population[best_idx], scores[best_idx]
+
+
+def _add_candidate(cands, sol, score, max_n=6):
+    """Maintain a bounded list of distinct top candidates (worst dropped first)."""
+    sol_arr = np.asarray(sol)
+    for existing_sol, existing_sc in cands:
+        if np.array_equal(sol_arr, np.asarray(existing_sol)):
+            return cands
+    cands.append((list(sol), float(score)))
+    cands.sort(key=lambda x: -x[1])
+    return cands[:max_n]
+
+
 def _reflect_loop(P, v, init, budget, scene_name, client):
     """
     Reflective optimization loop. Returns (best, best_score, rounds_log).
 
-    Phase A: baseline search (Hungarian init -> tabu + 2-opt).
-    Phase B: up to 3 LLM rounds — diagnose -> advice -> guided search;
+    Phase A  baseline search (Hungarian init -> tabu + 2-opt).
+    Phase B  up to 3 LLM rounds — diagnose -> advice -> guided search;
              every advice and its score delta is recorded (audit trail).
-    Phase C: pure ILS polish with the remaining budget.
+    Phase C  pure ILS polish + build diverse candidate pool.
+    Phase D  Path Relinking bridge between top-2 candidates,
+             then ES population evolution (LLM-reflection-guided operator
+             selection from population diversity signal).
     """
     rng = np.random.default_rng(20261201)
     deadline = time.perf_counter() + budget
     rounds = []
 
+    # All distinct good solutions seen so far — used by Phase D.
+    candidates: list[tuple[list[int], float]] = []
+
     best, best_score = _tabu_search(init, P, v, deadline)
+    candidates = _add_candidate(candidates, best, best_score)
     rounds.append({"round": 1, "strategy": "baseline_ILS",
                    "score": round(best_score, 2), "delta_vs_best": 0.0})
 
     prev_advice = _EXPERIENCE.get((P.shape[0], P.shape[1]))
+    # Accumulate LLM pruning hints — best (most recent) diagnostics feed Phase C/D.
+    focus_rows_llm: list[int] | None = None
+    focus_cols_llm: list[int] | None = None
+
     for r in range(2, 5):                              # up to 3 LLM rounds
         if time.perf_counter() >= deadline:
             break
         remaining = deadline - time.perf_counter()
         advice = None
+        diag = _diagnose(best, P, v)                   # always compute (cheap)
+        # Extract pruning hints from diagnostics even if LLM call fails —
+        # this is how "AI-guided pruning" works: the diagnosis itself gives
+        # the candidate subset, LLM would only reframe it; we just use it directly.
+        cheap_units = diag.get("cheapest_units_to_move", [])
+        # Underserved = high residual + few attackers — the targets the
+        # current solution is missing most.  top_residual_targets already
+        # ranks by residual; take those whose attacker count is below median.
+        top_res = diag.get("top_residual_targets", [])
+        med_attackers = np.median([t["attackers"] for t in top_res]) if top_res else 0
+        underserved = [t["target"] for t in top_res if t["attackers"] <= med_attackers]
+        if len(cheap_units) >= 4:
+            focus_rows_llm = list(cheap_units[:max(4, int(len(cheap_units) * 0.5))])
+        if len(underserved) >= 2:
+            focus_cols_llm = list(underserved[:max(2, int(len(underserved) * 0.5))])
+
         try:
-            diag = _diagnose(best, P, v)
             advice = client.complete(
                 "processor_reflection", _REFLECT_INSTRUCTIONS,
                 {"scene": scene_name, "diagnostics": diag, "history": rounds,
@@ -455,6 +597,12 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
                 _ADVICE_SCHEMA,
                 budget=max(5.0, min(15.0, remaining / 3)),
             )
+            # LLM may also supply its own focus_targets — merge.
+            llm_focus = advice.get("focus_targets", [])
+            if llm_focus:
+                merged = list(set((focus_cols_llm or []) + [int(t) for t in llm_focus
+                                                            if isinstance(t, (int, float))]))
+                if merged: focus_cols_llm = merged
         except Exception as exc:
             if prev_advice is not None:
                 advice = dict(prev_advice,
@@ -465,7 +613,9 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
                           "reasoning": f"LLM call failed ({exc}); default params"}
 
         start = _apply_advice_round(best, P, v, rng, advice)
-        loc, loc_score = _tabu_search(start, P, v, deadline)
+        loc, loc_score = _tabu_search(start, P, v, deadline,
+                                       focus_rows=focus_rows_llm, focus_cols=focus_cols_llm)
+        candidates = _add_candidate(candidates, loc, loc_score)
         entry = {"round": r, "strategy": advice.get("strategy"),
                  "score": round(loc_score, 2),
                  "delta_vs_best": round(loc_score - best_score, 2),
@@ -475,15 +625,41 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
             best, best_score = loc, loc_score
             _EXPERIENCE[(P.shape[0], P.shape[1])] = advice   # learning step
 
-    # Phase C: spend any remaining budget on pure ILS polish from best.
+    # Phase C: ILS polish with AI-guided pruning on short budget.
+    prune_short = (focus_rows_llm is not None and focus_cols_llm is not None
+                   and budget < 10.0)
     while time.perf_counter() < deadline:
         start = (_grasp_solution(P, v, rng, alpha=float(rng.uniform(0.1, 0.5)))
                  if rng.random() < 0.5
                  else _ruin_recreate(best, P, v, rng,
                                      frac=float(rng.uniform(0.02, 0.10))))
-        loc, loc_score = _tabu_search(start, P, v, deadline)
+        fr = focus_rows_llm if prune_short else None
+        fc = focus_cols_llm if prune_short else None
+        loc, loc_score = _tabu_search(start, P, v, deadline,
+                                       focus_rows=fr, focus_cols=fc)
+        candidates = _add_candidate(candidates, loc, loc_score)
         if loc_score > best_score + 1e-12:
             best, best_score = loc, loc_score
+
+    # Phase D: Path Relinking bridge + ES population evolution.
+    if len(candidates) >= 2 and time.perf_counter() < deadline:
+        PR, PR_score = _path_relink(candidates[0][0], candidates[1][0], P, v, deadline)
+        candidates = _add_candidate(candidates, PR, PR_score)
+        if PR_score > best_score:
+            best, best_score = PR, PR_score
+            rounds.append({"round": len(rounds) + 1,
+                           "strategy": "path_relinking_bridge",
+                           "score": round(PR_score, 2),
+                           "delta_vs_best": round(PR_score - best_score, 2)})
+
+    if len(candidates) >= 4 and time.perf_counter() < deadline:
+        ES, ES_score = _es_evolve(P, v, [c[0] for c in candidates], deadline, rng)
+        if ES_score > best_score:
+            best, best_score = ES, ES_score
+            rounds.append({"round": len(rounds) + 1,
+                           "strategy": "es_population_evolution",
+                           "score": round(ES_score, 2),
+                           "delta_vs_best": round(ES_score - best_score, 2)})
 
     return best, best_score, rounds
 

@@ -1,12 +1,17 @@
 """
-B05 processor baseline v3 — Iterated Local Search over tabu search.
+B05 processor v4 — GRASP + LNS ruin-&-recreate over tabu search.
 
 Strategy:
   norethink : Hungarian assignment + greedy fill (milliseconds, single-shot)
-  rethink   : Hungarian+greedy init -> ILS loop within a per-scene time budget:
-                1. tabu search (1-opt best-admissible moves, tabu list + aspiration)
-                2. on stall: 2-opt pair-swap escape (vectorized all-pairs scan)
-                3. if still stuck: random perturbation restart, keep global best
+  rethink   : within a per-scene time budget, iterate:
+                1. START either from
+                     - GRASP randomized-greedy construction (diversify), or
+                     - LNS ruin-&-recreate of the incumbent (intensify):
+                       remove the k least-valuable attackers, reinsert them
+                       by marginal gain (top-3 randomized choice)
+                2. tabu-search improve (1-opt best-admissible moves,
+                   tabu list + aspiration; 2-opt pair-swap escape on stall)
+                3. keep global best
 
 Objective (maximize expected destroyed blue value):
   blue j survival s[j] = prod(1 - P[i][j]) over attackers i
@@ -215,19 +220,57 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
 
 
 # ──────────────────────────────────────────────────────────────────────
-# Iterated local search (perturbation restarts within the time budget)
+# Construction (GRASP) and perturbation (LNS ruin-&-recreate)
 # ──────────────────────────────────────────────────────────────────────
 
-def _perturb(cur, nz_by_row, v, rng, frac=0.05):
-    """Randomly reassign ~5% of units to random reachable (P>0) targets."""
-    rows = len(cur)
+def _grasp_solution(P, v, rng, alpha=0.3):
+    """Randomized greedy: units in random order, pick a near-best target by
+    marginal gain v_j*s_j*P_ij (restricted candidate list, factor alpha)."""
+    rows, cols = P.shape
+    survival = np.ones(cols, dtype=np.float64)
+    result = [0] * rows
+    for i in rng.permutation(rows):
+        gains = v * survival * P[i]
+        gmax = float(gains.max())
+        if gmax <= _EPS:                       # unit hits nothing: random dump
+            result[i] = int(rng.integers(cols))
+            continue
+        cand = np.nonzero((gains >= alpha * gmax) & (gains > _EPS))[0]
+        j = int(cand[int(rng.integers(len(cand)))])
+        result[i] = j
+        survival[j] *= (1.0 - P[i, j])
+    return result
+
+
+def _ruin_recreate(cur, P, v, rng, frac=0.05):
+    """Remove the frac*rows least-valuable attackers, reinsert greedily
+    (randomized top-3 marginal gain). Smarter than uniform perturbation."""
+    rows, cols = P.shape
+    obj = _IncrementalObjective(P, v, cur)
+    rows_idx = np.arange(rows)
+
+    # per-unit removal cost (destroyed-value lost if i leaves its target)
+    p_own = np.minimum(P[rows_idx, np.asarray(cur)], 1.0 - _EPS)
+    rem_cost = v[np.asarray(cur)] * obj.survival[np.asarray(cur)] * p_own / (1.0 - p_own)
+
+    k = max(2, int(rows * frac))
+    victims = np.argsort(rem_cost)[:k]
+
+    # rebuild survival without the victims
+    surv = np.ones(cols, dtype=np.float64)
+    victim_set = set(int(i) for i in victims)
+    for i in range(rows):
+        if i not in victim_set:
+            surv[cur[i]] *= (1.0 - P[i, cur[i]])
+
+    # greedy reinsertion, randomized among top-3 marginal targets
     out = list(cur)
-    for _ in range(max(2, int(rows * frac))):
-        i = int(rng.integers(rows))
-        choices = nz_by_row[i]
-        if len(choices) == 0:
-            choices = np.array([int(np.argmax(v))])
-        out[i] = int(choices[int(rng.integers(len(choices)))])
+    for i in victims[rng.permutation(len(victims))]:
+        gains = v * surv * P[i]
+        top = np.argsort(gains)[-3:]
+        j = int(top[int(rng.integers(len(top)))])
+        out[i] = j
+        surv[j] *= (1.0 - P[i, j])
     return out
 
 
@@ -236,19 +279,15 @@ def _ils(P, v, init, time_budget, seed=20261201):
     deadline = time.perf_counter() + time_budget
 
     best, best_score = _tabu_search(init, P, v, deadline)
-    cur = list(best)
-
-    rows = P.shape[0]
-    nz_by_row = [np.nonzero(P[i] > _EPS)[0] for i in range(rows)]
 
     while time.perf_counter() < deadline:
-        pert = _perturb(cur, nz_by_row, v, rng)
-        loc, loc_score = _tabu_search(pert, P, v, deadline)
+        if rng.random() < 0.5:
+            start = _grasp_solution(P, v, rng, alpha=float(rng.uniform(0.1, 0.5)))
+        else:
+            start = _ruin_recreate(best, P, v, rng, frac=float(rng.uniform(0.02, 0.10)))
+        loc, loc_score = _tabu_search(start, P, v, deadline)
         if loc_score > best_score + 1e-12:
             best, best_score = loc, loc_score
-            cur = list(loc)
-        else:
-            cur = pert  # walk away from the failed basin
 
     return best
 
@@ -271,10 +310,32 @@ def process(scene, mode):
     P = np.asarray(scene.data["P"], dtype=np.float64)
     v = np.asarray(scene.data["v"], dtype=np.float64)
 
-    if mode == "norethink":
-        return _hungarian_plus(P, v)
+    # best-effort structured logging via processor_runtime (never fatal)
+    ctx = None
+    if _RUNTIME_AVAILABLE:
+        try:
+            ctx = RunContext(config={"scene_id": getattr(scene, "name", "?")})
+            ctx.sw.start()
+            ctx.log.info("process_start", phase="entry",
+                         mode=mode, rows=len(P), cols=len(v))
+        except Exception:
+            ctx = None
 
-    # rethink: ILS with a per-scene time budget (seconds).
-    budget = float(os.environ.get("PROCESSOR_RETHINK_BUDGET_S", "5"))
-    init = _hungarian_plus(P, v)
-    return _ils(P, v, init, time_budget=budget)
+    if mode == "norethink":
+        result = _hungarian_plus(P, v)
+    else:
+        # rethink: ILS with a per-scene time budget (seconds).
+        budget = float(os.environ.get("PROCESSOR_RETHINK_BUDGET_S", "5"))
+        init = _hungarian_plus(P, v)
+        result = _ils(P, v, init, time_budget=budget)
+
+    if ctx:
+        try:
+            ctx.log.info("process_done", phase="exit",
+                         elapsed_ms=ctx.sw.elapsed_ms())
+            ctx.sw.stop()
+            ctx.close()
+        except Exception:
+            pass
+
+    return result

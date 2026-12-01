@@ -121,6 +121,33 @@ class TabuGating:
         gate = 1.0 / (1.0 + np.exp(-logits))
         return gate
 
+    def active_neighborhood(self, G, P, survival, ratio=0.30):
+        """★ v11 真正的动态超立方体：邻域边存在性由 G 排名决定。
+
+        ratio=0.30 → 只有门控分数 top 30% 的邻域边是 ACTIVE。
+        其余邻域边被"抑制"（ACTIVITY=0）——就像神经元一样。
+
+        这不是权重调整，而是**邻域图本身的拓扑结构在每迭代变化**：
+        - survival 变 → G 重算 → ACTIVE 集变 → tabu 搜索的可选邻域变
+        - w/b 变（LLM 训练）→ G 分布整体变 → ACTIVE 拓扑重构
+
+        保底：ratio 被 clamp 到 [0.15, 0.95]，防止 ACTIVE 空集或无剪枝。
+        """
+        rows, cols = P.shape
+        reachable_mask = P > _EPS                     # 只有可达邻域参与排名
+        reachable_count = int(reachable_mask.sum())
+        k = max(int(reachable_count * max(0.15, min(0.95, ratio))), 1)
+
+        # 在可达邻域里找 G top-k 的平面索引
+        flat = np.where(reachable_mask.ravel())[0]
+        scores = G.ravel()[flat]
+        # argpartition 比 argsort 快（O(n) vs O(n log n)）
+        top_idx = flat[np.argpartition(scores, -k)[-k:]]
+
+        ACTIVE = np.zeros((rows, cols), dtype=bool)
+        ACTIVE.ravel()[top_idx] = True                # k 个 ACTIVE 边
+        return ACTIVE
+
     def apply_residual(self, delta, G):
         """★ v10 残差融合门控：delta_gated = α·(delta × G) + (1-α)·delta
 
@@ -416,26 +443,32 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
         delta = add + remove[:, np.newaxis]
         delta[rows_idx, j_old_arr] = -np.inf
 
-        # ★ v10 门控应用：残差融合 + 动态邻域图
-        # 门控只对非 tabu 区域生效。tabu 区域保持 -inf 不变——
-        # 否则 alpha×(delta*G) + (1-alpha)×delta 在 delta=-inf 时
-        # 会产生 0×(-inf)=nan 污染整个矩阵。
+        # ★ v11 动态超立方体门控 — 真正的神经元式激活/抑制
+        # 每 tabu 迭代重算 ACTIVE 邻域（门控 top-k 边），
+        # tabu 搜索只在 ACTIVE 里选 best-admissible。
+        # 这不是权重调整，而是邻域图拓扑本身在变。
+        ACTIVE = None
         if gating is not None:
-            tabu_mask = (delta == -np.inf)     # 先存 tabu 位置
             G = gating.gate_matrix(P, v, obj.survival, j_old_arr,
                                    tabu_until, it, tenure)
-            delta = gating.apply_residual(delta, G)
-            delta[tabu_mask] = -np.inf         # 恢复 tabu 区域
+            ACTIVE = gating.active_neighborhood(G, P, obj.survival, ratio=0.30)
 
         if use_focus:
             sub = delta[np.ix_(fr, fc)]
             masked_sub = np.where(tabu_until[np.ix_(fr, fc)] <= it, sub, -np.inf)
+            if ACTIVE is not None:
+                # ★ 动态图：只在 ACTIVE ∩ focus 邻域里选
+                active_focus = ACTIVE[np.ix_(fr, fc)]
+                masked_sub = np.where(active_focus, masked_sub, -np.inf)
             sub_flat = int(np.argmax(masked_sub))
             i_move, j_new = fr[sub_flat // len(fc)], fc[sub_flat % len(fc)]
             gain = float(masked_sub.ravel()[sub_flat])
         else:
             aspirate = cur_score + delta > best_score
             masked = np.where((tabu_until <= it) | aspirate, delta, -np.inf)
+            if ACTIVE is not None:
+                # ★ 动态图：只在 ACTIVE ∩ non-tabu 邻域里选
+                masked = np.where(ACTIVE, masked, -np.inf)
             flat = int(np.argmax(masked))
             i_move, j_new = divmod(flat, cols)
             gain = float(masked[i_move, j_new])

@@ -835,6 +835,42 @@ def _ant_colony_optimization(P, v, deadline, n_ants=10, alpha=1.0, beta=2.0,
 # Tabu search (1-opt moves + 2-opt escape on stall)
 # ──────────────────────────────────────────────────────────────────────
 
+# ──────────────────────────────────────────────────────────────────────
+# v17 Moebius Hypercube — Row-Gray Code Cyclic Tabu
+# ──────────────────────────────────────────────────────────────────────
+
+def _gray_permutation(n):
+    """Return a permutation of [0..n) that follows reflected Gray code.
+    
+    Gray code visits 2^n states with adjacent Hamming distance 1.
+    We need a permutation of n rows that covers each exactly once.
+    
+    Construction: iterate i=1..2n, take flip_bit = (i & -i).bit_length()-1,
+    collect unique ones until we have n. Stop early for efficiency.
+    
+    Returns: np.array of length n, each element is a unique row index.
+    """
+    if n <= 1:
+        return np.arange(n, dtype=np.int32)
+    seen = set()
+    flip_order = []
+    # Iterate up to n*2 — each bit flips ~2^(k-1) times, n*2 is safe bound
+    for i in range(1, n * max(2, n)):
+        flip_bit = (i & -i).bit_length() - 1
+        if flip_bit < n and flip_bit not in seen:
+            seen.add(flip_bit)
+            flip_order.append(flip_bit)
+        if len(flip_order) == n:
+            break
+    result = np.array(flip_order, dtype=np.int32)
+    if len(result) < n:
+        extra = np.setdiff1d(np.arange(n), result)
+        result = np.concatenate([result, extra])
+    return result[:n]
+
+
+# ──────────────────────────────────────────────────────────────────────
+
 def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=500000,
                  focus_rows=None, focus_cols=None, focus_rate=0.8,
                  theta=None, gating=None):
@@ -1003,6 +1039,34 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             stall = 0
         else:
             stall += 1
+            # ★ v17 Moebius Hypercube: 周期性 Gray code 行扫描
+            # stall 到 stall_limit/2 时触发 — 比爆了的 2-opt escape 更主动
+            if stall == stall_limit // 2:
+                # 构造 Gray code 行排列 (莫比乌斯环: 首尾相接不重复)
+                gray_rows = _gray_permutation(rows)
+                # 强制按 Gray code 顺序扫所有行的最佳移动
+                # 找每一行 i 在 Gray 排列里的 delta 最大值 argmax
+                for gi in gray_rows:
+                    j_candidates = np.argsort(delta[gi])[::-1]
+                    for jc in j_candidates[:min(5, cols)]:
+                        jc = int(jc)
+                        if jc == cur[gi]:
+                            continue
+                        sc2 = cur_score + float(delta[gi, jc])
+                        if sc2 > cur_score + 1e-9 and (
+                            tabu_until[gi, cur[gi]] <= it or sc2 > best_score
+                        ):
+                            obj.apply(gi, cur[gi], jc)
+                            cur[gi] = jc
+                            cur_score = sc2
+                            stall = 0
+                            break
+                # 扫描后重建 delta
+                obj.rebuild(cur)
+                cur_score = obj.destroyed()
+                # delta 会在下一循环重算
+                continue
+
             if stall >= stall_limit:
                 # 2-opt escape before giving up.
                 i1, i2, pair_gain = _best_pair_swap(cur, obj, P, obj.v, rows_idx)
@@ -1987,8 +2051,8 @@ def process(scene, mode):
                 P, v, inits, budget, getattr(scene, "name", "?"), client)
         else:
             # 无 LLM 时：直接用 Hungarian + tabu (保持稳定)
-            result = _tabu_search(inits[0], P, v,
-                                  time.perf_counter() + budget)
+            result, _tscore = _tabu_search(inits[0], P, v,
+                                            time.perf_counter() + budget)
             rounds = None
 
     if ctx:

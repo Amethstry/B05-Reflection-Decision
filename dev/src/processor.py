@@ -839,34 +839,29 @@ def _ant_colony_optimization(P, v, deadline, n_ants=10, alpha=1.0, beta=2.0,
 # v17 Moebius Hypercube — Row-Gray Code Cyclic Tabu
 # ──────────────────────────────────────────────────────────────────────
 
-def _gray_permutation(n):
-    """Return a permutation of [0..n) that follows reflected Gray code.
-    
-    Gray code visits 2^n states with adjacent Hamming distance 1.
-    We need a permutation of n rows that covers each exactly once.
-    
-    Construction: iterate i=1..2n, take flip_bit = (i & -i).bit_length()-1,
-    collect unique ones until we have n. Stop early for efficiency.
-    
-    Returns: np.array of length n, each element is a unique row index.
+def _gray_permutation(n, phase=0, reverse=False):
+    """True BRGC-ordered permutation of [0..n) — genuine Gray traversal.
+
+    i-th element = i ^ (i >> 1) over k = ceil(log2(n)) bits, filtered to < n.
+    This is the standard Gray ordering for arbitrary n: consecutive visited
+    row indices are hypercube neighbours in the 2^k index space.
+
+    phase:   cyclic shift — Moebius band has no distinguished start point.
+    reverse: flip traversal side — Moebius band is one-sided (翻面不折返).
+
+    Returns np.array of length n covering each row exactly once.
     """
     if n <= 1:
         return np.arange(n, dtype=np.int32)
-    seen = set()
-    flip_order = []
-    # Iterate up to n*2 — each bit flips ~2^(k-1) times, n*2 is safe bound
-    for i in range(1, n * max(2, n)):
-        flip_bit = (i & -i).bit_length() - 1
-        if flip_bit < n and flip_bit not in seen:
-            seen.add(flip_bit)
-            flip_order.append(flip_bit)
-        if len(flip_order) == n:
-            break
-    result = np.array(flip_order, dtype=np.int32)
-    if len(result) < n:
-        extra = np.setdiff1d(np.arange(n), result)
-        result = np.concatenate([result, extra])
-    return result[:n]
+    k = max(1, (n - 1).bit_length())
+    idx = np.arange(1 << k, dtype=np.int64)
+    gray = idx ^ (idx >> 1)
+    seq = gray[gray < n].astype(np.int32)  # bijection → covers 0..n-1 once
+    if phase:
+        seq = np.roll(seq, int(phase) % n)
+    if reverse:
+        seq = seq[::-1].copy()
+    return seq
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -914,6 +909,7 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
 
     stall = 0
     it = 0
+    moebius_n = 0  # v17.1 莫比乌斯扫描计数器 — 决定相位与翻面
     while it < max_iter and time.perf_counter() < deadline:
         it += 1
         use_focus = (focus_rows is not None and focus_cols is not None
@@ -1039,32 +1035,54 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             stall = 0
         else:
             stall += 1
-            # ★ v17 Moebius Hypercube: 周期性 Gray code 行扫描
-            # stall 到 stall_limit/2 时触发 — 比爆了的 2-opt escape 更主动
+            # ★ v17.1 Moebius Hypercube — 真 BRGC 序 + 相位滚动 + 翻面交替
+            # 触发时机: stall == stall_limit/2 (比爆了的 2-opt escape 更主动)
+            # 修复 4 个 v17 缺陷:
+            #   D1: 旧 _gray_permutation 退化为顺序扫描 → 换真 BRGC 序
+            #   D2: 扫描内 delta 是循环顶的 stale 值 → 每行现算 fresh delta
+            #   D3: 扫描移动不更新 j_old_arr → 循环顶 remove 项算错 → 补同步
+            #   D4: 扫描移动不设 tabu → 立刻被撤销振荡 → 补 tabu 标记
             if stall == stall_limit // 2:
-                # 构造 Gray code 行排列 (莫比乌斯环: 首尾相接不重复)
-                gray_rows = _gray_permutation(rows)
-                # 强制按 Gray code 顺序扫所有行的最佳移动
-                # 找每一行 i 在 Gray 排列里的 delta 最大值 argmax
-                for gi in gray_rows:
-                    j_candidates = np.argsort(delta[gi])[::-1]
-                    for jc in j_candidates[:min(5, cols)]:
-                        jc = int(jc)
-                        if jc == cur[gi]:
-                            continue
-                        sc2 = cur_score + float(delta[gi, jc])
+                moebius_n += 1
+                # 莫比乌斯环没有起点: 每次扫描从不同相位进入
+                phase = (moebius_n * max(1, rows // 7)) % max(1, rows)
+                # 莫比乌斯带单侧性: 奇偶次交替翻面 (正反方向遍历)
+                gray_rows = _gray_permutation(rows, phase=phase,
+                                              reverse=(moebius_n % 2 == 0))
+                # ★ 不动点遍历: 沿 Gray 环反复扫, 直到整圈无改进 (最多 4 圈)
+                # 这才是"无需折返遍历完全图"的完整语义 —
+                # 一圈接一圈同向前进, 首尾相接, 直到环上处处局部最优
+                for _pass in range(4):
+                    n_moves = 0
+                    for gi in gray_rows:
+                        gi = int(gi)
+                        # 每行现算 fresh delta (与主循环公式一致)
+                        add_g = (obj.v * obj.survival) * P[gi]
+                        p_old_g = min(P[gi, cur[gi]], 1.0 - _EPS)
+                        remove_g = (-obj.v[cur[gi]] * obj.survival[cur[gi]]
+                                    * p_old_g / (1.0 - p_old_g))
+                        d_row = add_g + remove_g
+                        d_row[cur[gi]] = -np.inf
+                        if float(d_row.max()) <= 1e-9:
+                            continue  # 该行无正增益, 快速跳过
+                        jc = int(np.argmax(d_row))
+                        sc2 = cur_score + float(d_row[jc])
                         if sc2 > cur_score + 1e-9 and (
                             tabu_until[gi, cur[gi]] <= it or sc2 > best_score
                         ):
-                            obj.apply(gi, cur[gi], jc)
+                            j_old_g = cur[gi]
+                            obj.apply(gi, j_old_g, jc)
                             cur[gi] = jc
+                            j_old_arr[gi] = jc                    # D3 修复: 同步
+                            tabu_until[gi, j_old_g] = it + tenure  # D4 修复: tabu
                             cur_score = sc2
-                            stall = 0
-                            break
-                # 扫描后重建 delta
+                            n_moves += 1
+                    if n_moves == 0:
+                        break  # 整圈无改进 — 到达 Gray 环局部最优点
+                stall = 0
+                # 扫描后重建, 杀浮点漂移; delta 下循环重算
                 obj.rebuild(cur)
                 cur_score = obj.destroyed()
-                # delta 会在下一循环重算
                 continue
 
             if stall >= stall_limit:

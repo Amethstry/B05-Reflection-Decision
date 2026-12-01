@@ -49,6 +49,88 @@ _EPS = 1e-9  # numerical guard: keep (1 - p) away from 0
 
 
 # ──────────────────────────────────────────────────────────────────────
+# v8: Search Strategy Embedding — LLM-as-controller
+# ──────────────────────────────────────────────────────────────────────
+# Core insight: LLM = neural network, search algorithm = iterative solver.
+# Couple them by having the LLM emit a low-dim "strategy embedding" θ that
+# dynamically tunes EVERY internal hyperparameter of the search.  This is
+# like attention gates in a neural net — a single vector controls how
+# information flows through the whole computation graph.
+#
+# θ is 8-dim, each in [0,1], mapped as:
+#   θ[0] → tabu_tenure      = 3 + θ[0] * 27        (conservatism)
+#   θ[1] → focus_rate       = θ[1] * 0.9            (AI pruning intensity)
+#   θ[2] → ruin_frac_mean   = 0.02 + θ[2] * 0.13    (LNS destroy size)
+#   θ[3] → ES population μ  = 4 + int(θ[3] * 12)    (population size)
+#   θ[4] → ES elite ratio   = 0.1 + θ[4] * 0.4      (selection pressure)
+#   θ[5] → PR local_steps   = 10 + int(θ[5] * 90)  (waypoint polish depth)
+#   θ[6] → phase order      = "ES_then_PR" if θ[6] > 0.5 else "PR_then_ES"
+#   θ[7] → explore weight   = 0.3 + θ[7] * 0.6      (ILS: grasp vs ruin)
+
+_STRATEGY_EMBEDDING_DIM = 8
+
+
+def _normalize_theta(raw):
+    """Clamp any LLM-supplied or heuristic θ into [0,1]^8."""
+    if raw is None:
+        return None
+    arr = np.asarray(raw, dtype=np.float64).ravel()
+    if len(arr) < _STRATEGY_EMBEDDING_DIM:
+        arr = np.pad(arr, (0, _STRATEGY_EMBEDDING_DIM - len(arr)),
+                     constant_values=0.5)
+    return np.clip(arr[:_STRATEGY_EMBEDDING_DIM], 0.0, 1.0)
+
+
+def _default_theta(P, v):
+    """Heuristic θ from scene features — used when LLM call fails."""
+    rows, cols = P.shape
+    density = rows / cols
+    nnz_ratio = float(np.count_nonzero(P)) / (rows * cols)
+
+    theta = np.full(_STRATEGY_EMBEDDING_DIM, 0.5)
+
+    # Low density = scarce firepower → conservative, prune heavily.
+    if density < 1.5:
+        theta[0] = 0.7     # longer tabu tenure
+        theta[1] = 0.8     # strong AI pruning
+        theta[2] = 0.2     # small ruin (don't break scarce assignments)
+        theta[3] = 0.7     # larger ES pop (more tries)
+        theta[5] = 0.6     # deeper PR polish
+    else:
+        theta[0] = 0.4     # shorter tenure
+        theta[1] = 0.3     # light pruning (dense enough to explore)
+        theta[2] = 0.6     # larger ruin
+        theta[3] = 0.4     # smaller pop
+        theta[5] = 0.4
+
+    # Sparse P matrix → more uncertainty → prefer ES exploration over PR.
+    if nnz_ratio < 0.6:
+        theta[6] = 0.7     # ES first
+        theta[7] = 0.7     # more exploration
+    else:
+        theta[6] = 0.3     # PR first
+        theta[7] = 0.4
+
+    return theta
+
+
+def _theta_params(theta):
+    """Decode θ into a dict of concrete hyperparameters."""
+    t = _normalize_theta(theta)
+    return {
+        "tabu_tenure":       int(round(3.0  + t[0] * 27.0)),
+        "focus_rate":        float(t[1] * 0.9),
+        "ruin_frac_mean":    float(0.02 + t[2] * 0.13),
+        "es_mu":             int(round(4 + t[3] * 12)),
+        "es_elite_ratio":    float(0.1  + t[4] * 0.4),
+        "pr_local_steps":    int(round(10 + t[5] * 90)),
+        "phase_order":       "ES_then_PR" if t[6] > 0.5 else "PR_then_ES",
+        "explore_weight":    float(0.3  + t[7] * 0.6),
+        "theta_raw":         t.tolist(),
+    }
+
+
+# ──────────────────────────────────────────────────────────────────────
 # Objective helpers
 # ──────────────────────────────────────────────────────────────────────
 
@@ -148,7 +230,8 @@ def _best_pair_swap(cur, obj, P, v, rows_idx):
 # ──────────────────────────────────────────────────────────────────────
 
 def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=500000,
-                 focus_rows=None, focus_cols=None, focus_rate=0.8):
+                 focus_rows=None, focus_cols=None, focus_rate=0.8,
+                 theta=None):
     """
     Best-admissible-move tabu search. Returns (best_result, best_score).
 
@@ -158,7 +241,16 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
     concentrating budget on high-potential directions.  The remaining
     (1-focus_rate) iterations do a full global pass so we never get stuck
     in a local basin that the LLM missed.
+
+    If theta (the strategy embedding dict from _theta_params) is given,
+    its tabu_tenure / focus_rate override the explicit parameters.
+    This is how the LLM controller dynamically retunes every search run.
     """
+    # θ override — LLM controller sets these per scene/round.
+    if theta is not None:
+        tenure = theta.get("tabu_tenure", tenure)
+        focus_rate = theta.get("focus_rate", focus_rate)
+
     rows, cols = P.shape
     obj = _IncrementalObjective(P, v, result)
     rows_idx = np.arange(rows)
@@ -355,17 +447,34 @@ _EXPERIENCE = {}
 
 
 class _FakeAdvisor:
-    """Offline plumbing test: static advice without network calls."""
+    """Offline plumbing test: static advice + θ-tuning without network calls."""
 
     def complete(self, stage, instructions, data, schema, *, budget=None):
         diag = data.get("diagnostics", {})
         focus = [t["target"] for t in diag.get("top_residual_targets", [])[:5]]
+        # Simulate LLM θ update: take current_theta, nudge slightly toward
+        # what would help this specific scene (low dest rate → more exploration).
+        cur_theta = data.get("current_theta")
+        destroy_rate = diag.get("destroy_rate", 0.5)
+        if cur_theta is not None and len(cur_theta) == _STRATEGY_EMBEDDING_DIM:
+            theta_out = list(cur_theta)
+            if destroy_rate < 0.8:          # weak scene → explore more
+                theta_out[2] = min(0.9, theta_out[2] + 0.1)   # bigger ruin
+                theta_out[3] = min(0.9, theta_out[3] + 0.15)  # bigger ES pop
+                theta_out[7] = min(0.9, theta_out[7] + 0.1)   # more explore weight
+            else:                            # strong scene → exploit
+                theta_out[0] = max(0.2, theta_out[0] - 0.1)   # shorter tenure
+                theta_out[4] = min(0.9, theta_out[4] + 0.1)   # stronger selection
+        else:
+            theta_out = [0.5] * _STRATEGY_EMBEDDING_DIM
+
         return {
-            "reasoning": "fake advisor: focus on top residual targets",
-            "strategy": "guided_ruin",
+            "reasoning": f"fake advisor: destroy_rate={destroy_rate}, θ tuning applied",
+            "strategy": "guided_ruin" if destroy_rate < 0.8 else "grasp_restart",
             "focus_targets": focus,
             "ruin_fraction": 0.08,
             "grasp_alpha": 0.3,
+            "strategy_embedding": theta_out,
         }
 
 
@@ -445,11 +554,18 @@ def _apply_advice_round(best, P, v, rng, advice):
     return out
 
 
-def _path_relink(A, B, P, v, deadline, tabu_tenure=10, local_steps=30):
+def _path_relink(A, B, P, v, deadline, tabu_tenure=10, local_steps=30,
+                 theta=None):
     """Path Relinking bridge: walk from A toward B flipping differing genes,
     local-search at each waypoint.  Catches solutions that sit BETWEEN two
     local-optima basins — the submodular landscape often hides the true best
-    there, not at either end-point."""
+    there, not at either end-point.
+
+    θ controller overrides local_steps (pr_local_steps) and tabu_tenure."""
+    if theta is not None:
+        tabu_tenure = theta.get("tabu_tenure", tabu_tenure)
+        local_steps = theta.get("pr_local_steps", local_steps)
+
     rows = len(A)
     A_arr = np.asarray(A, dtype=np.int64)
     B_arr = np.asarray(B, dtype=np.int64)
@@ -488,14 +604,19 @@ def _path_relink(A, B, P, v, deadline, tabu_tenure=10, local_steps=30):
     return best, best_score
 
 
-def _es_evolve(P, v, seeds, deadline, rng, k_elite=3, mu=8):
+def _es_evolve(P, v, seeds, deadline, rng, k_elite=3, mu=8, theta=None):
     """Evolutionary strategy with LLM-guided operator selection.
 
     Diversity of the current population signals the LLM-equivalent choice:
       diversity high  →  exploit  (elite_swap: copy genes from top individuals)
       diversity low   →  explore  (ruin_recreate: big perturbations)
     This is the "strategy evolution + AI reflection guided" path.
-    """
+
+    θ controller overrides population size (es_mu), elite ratio, ruin frac
+    and tabu tenure used to polish each offspring."""
+    if theta is not None:
+        mu = theta.get("es_mu", mu)
+        k_elite = max(1, int(round(mu * theta.get("es_elite_ratio", k_elite / mu))))
     rows, cols = P.shape
     population = list(seeds[:mu])
     scores = [_destroyed_value(ind, P, v) for ind in population]
@@ -514,9 +635,13 @@ def _es_evolve(P, v, seeds, deadline, rng, k_elite=3, mu=8):
                 for _ in range(n_swap):
                     child[int(rng.integers(rows))] = target[int(rng.integers(rows))]
             else:
-                frac = float(rng.uniform(0.05, 0.15))
+                frac_mean = theta.get("ruin_frac_mean", 0.1) if theta else 0.1
+                frac = float(rng.uniform(max(0.02, frac_mean * 0.5), min(0.2, frac_mean * 1.5)))
                 child = _ruin_recreate(parent, P, v, rng, frac=frac)
-            child, _ = _tabu_search(child, P, v, deadline, tenure=12, stall_limit=300, max_iter=2000)
+            tabu_t = theta.get("tabu_tenure", 12) if theta else 12
+            child, _ = _tabu_search(child, P, v, deadline,
+                                    tenure=tabu_t, stall_limit=300, max_iter=2000,
+                                    theta=theta)
             offspring.append(child)
         population = population + offspring
         scores = [_destroyed_value(ind, P, v) for ind in population]
@@ -541,46 +666,62 @@ def _add_candidate(cands, sol, score, max_n=6):
 
 def _reflect_loop(P, v, init, budget, scene_name, client):
     """
-    Reflective optimization loop. Returns (best, best_score, rounds_log).
+    v8 Reflective optimization loop with LLM-as-controller (θ embedding).
 
-    Phase A  baseline search (Hungarian init -> tabu + 2-opt).
-    Phase B  up to 3 LLM rounds — diagnose -> advice -> guided search;
-             every advice and its score delta is recorded (audit trail).
-    Phase C  pure ILS polish + build diverse candidate pool.
-    Phase D  Path Relinking bridge between top-2 candidates,
-             then ES population evolution (LLM-reflection-guided operator
-             selection from population diversity signal).
+    Core coupling idea: the LLM is NOT an external advisor that gives
+    high-level "try harder" tips.  It is a CONTROLLER that emits a low-dim
+    strategy embedding θ which dynamically tunes EVERY internal hyperparameter
+    of the search — tabu tenure, pruning intensity, ES population size,
+    Path Relinking depth, ILS ruin fraction, phase execution order.
+
+    This is exactly how attention gates work in neural nets: one vector
+    controls information flow through the whole computation graph.
+    The search algorithm's delta is the "gradient"; θ is the "weights"
+    that modulate how that gradient is used.
+
+    Phase A  baseline ILS — uses θ from experience or heuristic default.
+    Phase B  up to 3 LLM rounds — each can UPDATE θ (learning!), plus
+             standard advice; audit trail records θ before/after.
+    Phase C  ILS polish — θ controls ruin frac, explore weight, pruning.
+    Phase D  PR + ES — θ controls execution order, PR depth, ES μ/elite.
     """
     rng = np.random.default_rng(20261201)
     deadline = time.perf_counter() + budget
     rounds = []
 
+    # ── Step 0: initialize θ ──────────────────────────────────────────
+    # Try experience first (θ + advice together), else heuristic default.
+    exp = _EXPERIENCE.get((P.shape[0], P.shape[1]))
+    if exp and isinstance(exp, dict) and "theta_embedding" in exp:
+        theta_raw = exp["theta_embedding"]
+    else:
+        theta_raw = _default_theta(P, v)
+    theta = _theta_params(theta_raw)
+
     # All distinct good solutions seen so far — used by Phase D.
     candidates: list[tuple[list[int], float]] = []
 
-    best, best_score = _tabu_search(init, P, v, deadline)
+    # ── Phase A: baseline ILS ─────────────────────────────────────────
+    best, best_score = _tabu_search(init, P, v, deadline, theta=theta)
     candidates = _add_candidate(candidates, best, best_score)
-    rounds.append({"round": 1, "strategy": "baseline_ILS",
-                   "score": round(best_score, 2), "delta_vs_best": 0.0})
+    rounds.append({"round": 1, "phase": "A_baseline_ILS",
+                   "score": round(best_score, 2), "delta_vs_best": 0.0,
+                   "theta_snapshot": {k: v for k, v in theta.items() if k != "theta_raw"}})
 
-    prev_advice = _EXPERIENCE.get((P.shape[0], P.shape[1]))
-    # Accumulate LLM pruning hints — best (most recent) diagnostics feed Phase C/D.
+    # LLM pruning hints — extracted from _diagnose (Phase B always runs this).
     focus_rows_llm: list[int] | None = None
     focus_cols_llm: list[int] | None = None
 
-    for r in range(2, 5):                              # up to 3 LLM rounds
+    # ── Phase B: up to 3 LLM rounds — each can UPDATE θ ────────────────
+    prev_advice = exp.get("advice") if exp and isinstance(exp, dict) else None
+    for r in range(2, 5):
         if time.perf_counter() >= deadline:
             break
         remaining = deadline - time.perf_counter()
-        advice = None
-        diag = _diagnose(best, P, v)                   # always compute (cheap)
-        # Extract pruning hints from diagnostics even if LLM call fails —
-        # this is how "AI-guided pruning" works: the diagnosis itself gives
-        # the candidate subset, LLM would only reframe it; we just use it directly.
+        diag = _diagnose(best, P, v)
+
+        # Always compute pruning hints from diagnostics — even if LLM call fails.
         cheap_units = diag.get("cheapest_units_to_move", [])
-        # Underserved = high residual + few attackers — the targets the
-        # current solution is missing most.  top_residual_targets already
-        # ranks by residual; take those whose attacker count is below median.
         top_res = diag.get("top_residual_targets", [])
         med_attackers = np.median([t["attackers"] for t in top_res]) if top_res else 0
         underserved = [t["target"] for t in top_res if t["attackers"] <= med_attackers]
@@ -589,15 +730,24 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
         if len(underserved) >= 2:
             focus_cols_llm = list(underserved[:max(2, int(len(underserved) * 0.5))])
 
+        advice = None
+        theta_before = list(theta["theta_raw"])
         try:
             advice = client.complete(
                 "processor_reflection", _REFLECT_INSTRUCTIONS,
                 {"scene": scene_name, "diagnostics": diag, "history": rounds,
-                 "previous_advice": prev_advice},
+                 "previous_advice": prev_advice,
+                 "current_theta": theta["theta_raw"]},      # ← LLM sees current θ!
                 _ADVICE_SCHEMA,
                 budget=max(5.0, min(15.0, remaining / 3)),
             )
-            # LLM may also supply its own focus_targets — merge.
+            # ★ KEY: LLM can UPDATE θ via strategy_embedding field.
+            llm_theta = advice.get("strategy_embedding")
+            if llm_theta is not None:
+                new_theta_raw = _normalize_theta(llm_theta)
+                if new_theta_raw is not None:
+                    theta = _theta_params(new_theta_raw)
+            # LLM may also supply its own focus_targets — merge into pruning hints.
             llm_focus = advice.get("focus_targets", [])
             if llm_focus:
                 merged = list(set((focus_cols_llm or []) + [int(t) for t in llm_focus
@@ -614,52 +764,81 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
 
         start = _apply_advice_round(best, P, v, rng, advice)
         loc, loc_score = _tabu_search(start, P, v, deadline,
-                                       focus_rows=focus_rows_llm, focus_cols=focus_cols_llm)
+                                       focus_rows=focus_rows_llm,
+                                       focus_cols=focus_cols_llm,
+                                       theta=theta)
         candidates = _add_candidate(candidates, loc, loc_score)
-        entry = {"round": r, "strategy": advice.get("strategy"),
+
+        entry = {"round": r, "phase": "B_LLM_reflection",
+                 "strategy": advice.get("strategy"),
                  "score": round(loc_score, 2),
                  "delta_vs_best": round(loc_score - best_score, 2),
-                 "advice": advice}
+                 "theta_before": theta_before,
+                 "theta_after": list(theta["theta_raw"]),
+                 "theta_changed": list(theta["theta_raw"]) != theta_before,
+                 "advice": {k: v for k, v in advice.items() if k != "strategy_embedding"}}
         rounds.append(entry)
+
         if loc_score > best_score + 1e-12:
             best, best_score = loc, loc_score
-            _EXPERIENCE[(P.shape[0], P.shape[1])] = advice   # learning step
+            # Learning step: persist θ + advice per scene shape.
+            _EXPERIENCE[(P.shape[0], P.shape[1])] = {
+                "theta_embedding": theta["theta_raw"],
+                "advice": advice,
+            }
 
-    # Phase C: ILS polish with AI-guided pruning on short budget.
-    prune_short = (focus_rows_llm is not None and focus_cols_llm is not None
-                   and budget < 10.0)
+    # ── Phase C: ILS polish — θ controls ruin frac + explore weight ─────
     while time.perf_counter() < deadline:
-        start = (_grasp_solution(P, v, rng, alpha=float(rng.uniform(0.1, 0.5)))
-                 if rng.random() < 0.5
-                 else _ruin_recreate(best, P, v, rng,
-                                     frac=float(rng.uniform(0.02, 0.10))))
-        fr = focus_rows_llm if prune_short else None
-        fc = focus_cols_llm if prune_short else None
+        explore_w = theta.get("explore_weight", 0.5)
+        frac_mean = theta.get("ruin_frac_mean", 0.08)
+        if rng.random() < explore_w:
+            start = _grasp_solution(P, v, rng, alpha=float(rng.uniform(0.1, 0.5)))
+        else:
+            frac = float(rng.uniform(max(0.02, frac_mean * 0.5),
+                                     min(0.2, frac_mean * 1.5)))
+            start = _ruin_recreate(best, P, v, rng, frac=frac)
         loc, loc_score = _tabu_search(start, P, v, deadline,
-                                       focus_rows=fr, focus_cols=fc)
+                                       focus_rows=focus_rows_llm,
+                                       focus_cols=focus_cols_llm,
+                                       theta=theta)
         candidates = _add_candidate(candidates, loc, loc_score)
         if loc_score > best_score + 1e-12:
             best, best_score = loc, loc_score
 
-    # Phase D: Path Relinking bridge + ES population evolution.
-    if len(candidates) >= 2 and time.perf_counter() < deadline:
-        PR, PR_score = _path_relink(candidates[0][0], candidates[1][0], P, v, deadline)
-        candidates = _add_candidate(candidates, PR, PR_score)
-        if PR_score > best_score:
-            best, best_score = PR, PR_score
-            rounds.append({"round": len(rounds) + 1,
-                           "strategy": "path_relinking_bridge",
-                           "score": round(PR_score, 2),
-                           "delta_vs_best": round(PR_score - best_score, 2)})
+    # ── Phase D: PR + ES — θ controls execution order ───────────────────
+    phase_order = theta.get("phase_order", "PR_then_ES")
 
-    if len(candidates) >= 4 and time.perf_counter() < deadline:
-        ES, ES_score = _es_evolve(P, v, [c[0] for c in candidates], deadline, rng)
-        if ES_score > best_score:
-            best, best_score = ES, ES_score
-            rounds.append({"round": len(rounds) + 1,
-                           "strategy": "es_population_evolution",
-                           "score": round(ES_score, 2),
-                           "delta_vs_best": round(ES_score - best_score, 2)})
+    def _run_pr():
+        if len(candidates) < 2 or time.perf_counter() >= deadline:
+            return None, -np.inf
+        PR, PR_score = _path_relink(candidates[0][0], candidates[1][0], P, v,
+                                     deadline, theta=theta)
+        return PR, PR_score
+
+    def _run_es():
+        if len(candidates) < 4 or time.perf_counter() >= deadline:
+            return None, -np.inf
+        ES, ES_score = _es_evolve(P, v, [c[0] for c in candidates],
+                                   deadline, rng, theta=theta)
+        return ES, ES_score
+
+    if phase_order == "ES_then_PR":
+        first_label, first_fn = "es_population_evolution", _run_es
+        second_label, second_fn = "path_relinking_bridge", _run_pr
+    else:
+        first_label, first_fn = "path_relinking_bridge", _run_pr
+        second_label, second_fn = "es_population_evolution", _run_es
+
+    for label, fn in [(first_label, first_fn), (second_label, second_fn)]:
+        result, score = fn()
+        if result is not None and score > -np.inf:
+            candidates = _add_candidate(candidates, result, score)
+            if score > best_score:
+                best, best_score = result, score
+                rounds.append({"round": len(rounds) + 1, "phase": "D",
+                               "strategy": label,
+                               "score": round(score, 2),
+                               "delta_vs_best": round(score - best_score, 2)})
 
     return best, best_score, rounds
 

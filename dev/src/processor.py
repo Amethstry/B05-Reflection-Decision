@@ -424,22 +424,41 @@ _ADVICE_SCHEMA = {
         "focus_targets": {"type": "array", "items": {"type": "integer"}},
         "ruin_fraction": {"type": "number"},
         "grasp_alpha": {"type": "number"},
+        "strategy_embedding": {
+            "type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
+            "minItems": _STRATEGY_EMBEDDING_DIM, "maxItems": _STRATEGY_EMBEDDING_DIM,
+        },
     },
     "required": ["reasoning", "strategy", "focus_targets", "ruin_fraction",
-                 "grasp_alpha"],
+                 "grasp_alpha", "strategy_embedding"],
 }
 
 _REFLECT_INSTRUCTIONS = (
-    "你是火力分配优化器的反思教练。优化器把每个红方单位分配到一个蓝方目标，"
-    "目标是最大化期望毁伤价值：每个目标的残余价值 = 目标价值 × 存活率，"
-    "存活率 = 该目标全部攻击者未命中概率之积。"
-    "你会收到当前最优解的诊断数据和历史轮次分数。请基于数据回答："
-    "1) 哪些目标火力过度拥挤（边际收益递减）；"
-    "2) 哪些高价值目标攻击不足（残余价值大、攻击者少）；"
-    "3) 下一轮搜索应如何调整：focus_targets 填需要加强攻击的目标编号，"
-    "ruin_fraction 取 0.02~0.15（拆毁重建比例），grasp_alpha 取 0.05~0.5（随机度），"
-    "strategy 选 guided_ruin（定向拆毁重建）/ grasp_restart（随机贪心重启）/ "
-    "keep_current（轻扰动微调）。建议必须具体且由数据支撑。只输出 JSON。"
+    "你是火力分配优化器的反思式控制器。优化器把每个红方单位分配到一个蓝方目标，"
+    "目标是最大化期望毁伤价值：destroyed = Σ v[j] × (1 - ∏(1 - P[i][j])) 对所有攻击 j 的红方单位 i。"
+    "存活率 s[j] = ∏(1 - P[i][j]) 表示目标 j 没被任何攻击者命中的概率。"
+    "诊断数据告诉你：当前毁伤率、每个目标的残余价值 v[j]×s[j]、哪些单位移动代价最低、"
+    "哪些目标最被忽视（高残余 + 少攻击者）。\n\n"
+    "★ 你的核心任务是更新策略嵌入向量 strategy_embedding — 一个 8 维向量 θ ∈ [0,1]⁸，"
+    "直接控制优化器的每一个内部超参数（就像神经网络的 attention 权重控制信息流）。\n"
+    "θ 每个分量的含义（映射是线性的）：\n"
+    "  θ[0] → tabu_tenure      = 3 + 27×θ[0]       禁忌表长度。弱场景建议 0.6~0.8（保守），强场景 0.3~0.5\n"
+    "  θ[1] → focus_rate       = 0.9×θ[1]          AI 剪枝强度。弱场景建议 0.7~0.9（集中火力），强场景 0.2~0.4\n"
+    "  θ[2] → ruin_frac_mean   = 0.02 + 0.13×θ[2]  LNS 拆毁重建比例。弱场景 0.1~0.3，强场景 0.5~0.7\n"
+    "  θ[3] → ES 种群 μ        = 4 + 12×θ[3]        演化种群大小。弱场景 0.7~0.9（多试几个），强场景 0.3~0.5\n"
+    "  θ[4] → ES elite ratio   = 0.1 + 0.4×θ[4]     选择压力。毁伤率低 → 0.3~0.5（强选择），毁伤率高 → 0.1~0.2\n"
+    "  θ[5] → PR 打磨深度       = 10 + 90×θ[5]       Path Relinking waypoint 打磨。弱场景 0.6~0.8\n"
+    "  θ[6] → phase order      θ[6]>0.5 = ES_then_PR 否则 PR_then_ES。稀疏 P 矩阵 → ES 先\n"
+    "  θ[7] → explore weight   = 0.3 + 0.6×θ[7]      ILS 探索 vs 利用。毁伤率低 → 0.7~0.9（多探索）\n\n"
+    "★ 诊断驱动的 θ 更新规则：\n"
+    "  - destroy_rate < 0.8 (弱场景，毁伤率低): θ[2]↑, θ[3]↑, θ[7]↑  → 更多探索、更大种群、更大破坏\n"
+    "  - destroy_rate > 0.9 (强场景，毁伤率高): θ[0]↓, θ[4]↑, θ[1]↓ → 更强利用、短禁忌、重选择\n"
+    "  - 如果上轮 θ 没带来改进 (delta_vs_best ≤ 0): θ 必须做显著扰动（至少 2 个分量变化 > 0.15）\n"
+    "  - focus_targets 填需要加强攻击的目标编号（top_residual 里 attackers 少的）\n"
+    "  - ruin_fraction 取 0.02~0.15，grasp_alpha 取 0.05~0.5\n"
+    "  - strategy 选 guided_ruin / grasp_restart / keep_current\n\n"
+    "★ 你会收到 current_theta（上一轮的 θ）。用它作为起点，根据诊断做增量调整。\n"
+    "只输出符合 JSON schema 的对象，额外字段一律不要。"
 )
 
 # in-process knowledge base: (rows, cols) -> last advice that improved the score

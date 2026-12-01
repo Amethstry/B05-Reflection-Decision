@@ -93,10 +93,10 @@ class TabuGating:
     N_FEATURES = 4
     FEATURE_NAMES = ['P', 'residual', 'current_target', 'tabu_norm']
 
-    def __init__(self, w=None, b=0.0):
+    def __init__(self, w=None, b=0.0, alpha=0.4):
         if w is None:
-            # 合理默认：弱场景保守探索（w₁↑残余权重，w₃↑禁忌约束）
-            self.w = np.array([0.5, 0.5, -0.3, -0.5], dtype=np.float64)
+            # 合理默认：保守探索
+            self.w = np.array([0.5, 0.5, -0.4, -0.4], dtype=np.float64)
         else:
             arr = np.asarray(w, dtype=np.float64).ravel()
             if len(arr) < self.N_FEATURES:
@@ -104,60 +104,79 @@ class TabuGating:
                              constant_values=0.0)
             self.w = arr[:self.N_FEATURES].copy()
         self.b = float(b)
+        self.alpha = float(max(0.0, min(1.0, alpha)))   # 残差融合系数
 
     def gate_matrix(self, P, v, survival, current_j, tabu_until, it, tenure):
         """构造当前迭代的门控矩阵 G[i][j] ∈ (0, 1)，shape rows × cols。"""
         rows, cols = P.shape
-        # f₀
         f0 = P
-        # f₁ 残余价值 v[j] × s[j]，广播到 rows × cols
         f1 = v[np.newaxis, :] * survival[np.newaxis, :]
-        # f₂ 单位 i 当前是否打 j（one-hot 解）
         f2 = (current_j[:, np.newaxis] == np.arange(cols)[np.newaxis, :]).astype(np.float64)
-        # f₃ 禁忌剩余时间归一化：1 = 完全自由，0 = 刚禁忌
         remaining = np.maximum(0, tabu_until.astype(np.float64) - float(it))
         f3 = 1.0 - np.minimum(1.0, remaining / max(1, float(tenure)))
 
-        # G = sigmoid(w · features + b)，逐元素
         logits = (self.w[0] * f0 + self.w[1] * f1 + self.w[2] * f2 +
                   self.w[3] * f3 + self.b)
-        # clip 避免 exp overflow
         logits = np.clip(logits, -50.0, 50.0)
         gate = 1.0 / (1.0 + np.exp(-logits))
         return gate
 
-    def apply(self, delta, G):
-        """门控应用：delta_gated = delta × G（原位不修改输入）。"""
-        return delta * G
+    def apply_residual(self, delta, G):
+        """★ v10 残差融合门控：delta_gated = α·(delta × G) + (1-α)·delta
+
+        α 由启发式/LLM 控制（默认 0.4）。
+        这保证了门控是**增量引导**而非硬替换——即使门控方向错了，
+        至少还有 (1-α) 的残差通道走原始 tabu 搜索，保底分数不掉。
+        同时 α 越小，门控越"弱"，门控方向对 tabu 的影响越小。
+        """
+        alpha = getattr(self, 'alpha', 0.4)
+        return alpha * (delta * G) + (1.0 - alpha) * delta
 
     def to_dict(self):
-        return {"w": self.w.tolist(), "b": self.b}
+        return {"w": self.w.tolist(), "b": self.b, "alpha": getattr(self, 'alpha', 0.4)}
 
     @classmethod
     def from_dict(cls, d):
-        return cls(w=d.get("w"), b=d.get("b", 0.0))
+        return cls(w=d.get("w"), b=d.get("b", 0.0), alpha=d.get("alpha", 0.4))
 
     def copy(self):
-        return TabuGating(w=self.w.copy(), b=self.b)
+        g = TabuGating(w=self.w.copy(), b=self.b)
+        g.alpha = getattr(self, 'alpha', 0.4)
+        return g
 
     def __repr__(self):
-        return f"TabuGating(w={self.w.round(2).tolist()}, b={self.b:.2f})"
+        return (f"TabuGating(w={self.w.round(2).tolist()}, b={self.b:.2f}, "
+                f"alpha={getattr(self,'alpha',0.4):.2f})")
 
 
 def _default_gating(P, v, survival):
-    """启发式门控初始化：根据场景密度和残余价值设默认 w/b。"""
+    """启发式门控初始化：根据场景密度和毁伤率设默认 w/b/alpha。
+
+    v10 修复：用 AND 而非 OR 判断弱场景——两个信号都弱才是真弱。
+    v10 新增 alpha：残差融合系数，门控是增量修正而非硬替换。
+    """
     rows, cols = P.shape
     density = rows / cols
     dest_rate = 1.0 - float(np.mean(survival)) if survival is not None else 0.7
     g = TabuGating()
-    if density < 1.5 or dest_rate < 0.75:
-        # 弱场景：更积极探索残余高的 + 放松禁忌
-        g.w = np.array([0.3, 0.9, -0.2, -0.2], dtype=np.float64)
-        g.b = 0.2       # 整体偏激进
+    g.alpha = 0.4                       # 残差融合：40% 门控 + 60% 原始 tabu
+
+    # ★ 修复：弱场景 = 稀疏 AND 毁伤差（两个信号都弱才是真弱）
+    if density < 1.5 and dest_rate < 0.80:
+        # 真·弱场景：火力稀缺 → 更积极探索残余高的 + 放松禁忌
+        g.w = np.array([0.4, 0.9, -0.2, -0.2], dtype=np.float64)
+        g.b = 0.3       # 整体偏激进
+        g.alpha = 0.5   # 门控权重大（探索方向重要）
+    elif density >= 2.0 and dest_rate >= 0.85:
+        # 真·强场景：火力充足 → 更保守 + 保持当前分配
+        g.w = np.array([0.7, 0.3, -0.6, -0.7], dtype=np.float64)
+        g.b = -0.2      # 整体偏保守
+        g.alpha = 0.3   # 门控权重小（tabu 本身已经好）
     else:
-        # 强场景：更保守 + 保持当前分配
-        g.w = np.array([0.6, 0.3, -0.5, -0.7], dtype=np.float64)
-        g.b = -0.1      # 整体偏保守
+        # 中间态：保守中间值
+        g.w = np.array([0.5, 0.5, -0.4, -0.4], dtype=np.float64)
+        g.b = 0.0
+        g.alpha = 0.35
     return g
 
 
@@ -397,12 +416,16 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
         delta = add + remove[:, np.newaxis]
         delta[rows_idx, j_old_arr] = -np.inf
 
-        # ★ v9: TabuGating 门控 — delta × G[i][j]
-        # G[i][j] = sigmoid(w·features + b) 逐邻域打分
+        # ★ v10 门控应用：残差融合 + 动态邻域图
+        # 门控只对非 tabu 区域生效。tabu 区域保持 -inf 不变——
+        # 否则 alpha×(delta*G) + (1-alpha)×delta 在 delta=-inf 时
+        # 会产生 0×(-inf)=nan 污染整个矩阵。
         if gating is not None:
+            tabu_mask = (delta == -np.inf)     # 先存 tabu 位置
             G = gating.gate_matrix(P, v, obj.survival, j_old_arr,
                                    tabu_until, it, tenure)
-            delta = delta * G                             # 门控后 delta
+            delta = gating.apply_residual(delta, G)
+            delta[tabu_mask] = -np.inf         # 恢复 tabu 区域
 
         if use_focus:
             sub = delta[np.ix_(fr, fc)]
@@ -890,13 +913,15 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
     # All distinct good solutions seen so far — used by Phase D.
     candidates: list[tuple[list[int], float]] = []
 
-    # ── Phase A: baseline ILS — ★ 带门控的禁忌搜索 ───────────────────
-    best, best_score = _tabu_search(init, P, v, deadline, theta=theta, gating=gating)
+    # ── Phase A: baseline ILS — ★ 纯 tabu 无门控（快速收敛 baseline） ──
+    # v10: 门控 overhead 在 Phase A 预算紧张时反而害事。
+    # 先纯 tabu 拿到 baseline，Phase B 再用 LLM 训练的门控精调。
+    best, best_score = _tabu_search(init, P, v, deadline, theta=theta, gating=None)
     candidates = _add_candidate(candidates, best, best_score)
     rounds.append({"round": 1, "phase": "A_baseline_ILS",
                    "score": round(best_score, 2), "delta_vs_best": 0.0,
                    "theta_snapshot": {k: v for k, v in theta.items() if k != "theta_raw"},
-                   "gating_init": gating.to_dict()})
+                   "gating_available": gating.to_dict()})
 
     # LLM pruning hints
     focus_rows_llm: list[int] | None = None
@@ -994,7 +1019,10 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
                 "advice": advice,
             }
 
-    # ── Phase C: ILS polish — ★ 带门控的禁忌搜索 ────────────────────
+    # ── Phase C: ILS polish — ★ 交替门控（快搜无门控 + 精调带门控） ──
+    # v10: 每 3 轮 tabu，1 轮带门控（LLM 训练的 w/b），2 轮无门控快搜。
+    # 这样既利用了门控引导收益，又不浪费每 tabu 迭代的 overhead。
+    _c_count = 0
     while time.perf_counter() < deadline:
         explore_w = theta.get("explore_weight", 0.5)
         frac_mean = theta.get("ruin_frac_mean", 0.08)
@@ -1004,10 +1032,14 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
             frac = float(rng.uniform(max(0.02, frac_mean * 0.5),
                                      min(0.2, frac_mean * 1.5)))
             start = _ruin_recreate(best, P, v, rng, frac=frac)
+        # ★ 交替门控：每 3 轮第 1 轮带门控
+        use_gating_here = (gating is not None) and (_c_count % 3 == 0)
         loc, loc_score = _tabu_search(start, P, v, deadline,
                                        focus_rows=focus_rows_llm,
                                        focus_cols=focus_cols_llm,
-                                       theta=theta, gating=gating)
+                                       theta=theta,
+                                       gating=gating if use_gating_here else None)
+        _c_count += 1
         candidates = _add_candidate(candidates, loc, loc_score)
         if loc_score > best_score + 1e-12:
             best, best_score = loc, loc_score

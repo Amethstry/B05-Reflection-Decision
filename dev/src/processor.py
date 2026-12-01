@@ -534,6 +534,196 @@ def _evolve_population(P, v, deadline, population, pressure, rng,
 
 
 # ──────────────────────────────────────────────────────────────────────
+# v13: Three more non-convex discrete search operators
+# ──────────────────────────────────────────────────────────────────────
+# Existing operators: tabu, ILS, GRASP, LNS, ES (v12 Evolver), PR (path relinking)
+# New operators here: SA, VNS, ACO
+# Each has a distinct escape mechanism from local minima:
+#
+#   SA  (Simulated Annealing): Metropolis criterion + temperature decay
+#     → accepts worse moves with prob exp(-Δ/T); T 线性/指数衰减
+#     → 跳出局部最优的概率随时间降低
+#
+#   VNS (Variable Neighborhood Search): 多邻域结构自动切换
+#     → k=1: 1-opt; k=2: 2-opt; k=3: 翻 3 个分量; ...
+#     → 一个邻域卡了就换另一个（neighborhood change step）
+#
+#   ACO (Ant Colony Optimization): pheromone matrix 累积 + 启发式
+#     → pheromone τ[i][j] 累积好解用过的 (i,j) 边
+#     → 蚂蚁按 τ^α × η^β 概率选移动 (η=增量收益启发式)
+#     → 信息素蒸发 + 精英加强
+
+def _simulated_annealing(result, P, v, deadline, T0=50.0, Tf=0.01,
+                          cooling='geometric', alpha=0.999,
+                          iter_per_temp=500):
+    """模拟退火：Metropolis + 温度衰减。
+
+    T0 初始温度（控制接受坏解的概率）
+    Tf 终温（几乎不接受坏解）
+    cooling: 'geometric' T_{t+1} = α·T_t  或 'linear' T_{t+1} = T - ΔT
+    iter_per_temp: 每个温度迭代多少次
+    """
+    import time as _t
+    rows, cols = P.shape
+    cur = np.asarray(result, dtype=int)
+    cur_score = float(_destroyed_value(cur.tolist(), P, v))
+    best = cur.copy()
+    best_score = cur_score
+
+    T = float(T0)
+    rng = np.random.default_rng(20261201)
+    it = 0
+    stall = 0
+
+    while _t.perf_counter() < deadline and T > Tf and stall < 30:
+        # 1-opt move: 随机选一个单位，翻到随机可达目标
+        i = rng.integers(0, rows)
+        new_j = rng.integers(0, cols)
+        old_j = cur[i]
+        if new_j == old_j: continue
+        cur[i] = new_j
+        new_score = float(_destroyed_value(cur.tolist(), P, v))
+        delta = new_score - cur_score
+
+        if delta >= 0 or rng.random() < np.exp(-max(0, -delta) / max(T, 1e-9)):
+            cur_score = new_score
+            if cur_score > best_score:
+                best = cur.copy()
+                best_score = cur_score
+                stall = 0
+            else:
+                stall += 1
+        else:
+            cur[i] = old_j       # revert
+
+        it += 1
+        # 温度衰减
+        if it % iter_per_temp == 0:
+            if cooling == 'geometric':
+                T = T * alpha
+            else:
+                n_temps = max(1, (deadline - time.perf_counter()) / iter_per_temp)
+                T = T - (T0 - Tf) / n_temps
+
+    return best.tolist(), float(best_score)
+
+
+def _variable_neighborhood_search(result, P, v, deadline,
+                                   neighborhoods=None, max_no_improve=500):
+    """变邻域搜索：多邻域结构自动切换。
+
+    neighborhoods: 默认 [1, 2, 3, max(4, rows//20)]
+    简化版：shake 后直接接受 (无完整 local search, 节省算力)
+    成功 → 回到最小邻域；失败 → 切到下一个邻域
+    """
+    import time as _t
+    rows, cols = P.shape
+    if neighborhoods is None:
+        neighborhoods = [1, 2, 3, max(4, rows // 20)]
+    rng = np.random.default_rng(20261201)
+
+    cur = np.asarray(result, dtype=int)
+    cur_score = float(_destroyed_value(cur.tolist(), P, v))
+    best = cur.copy()
+    best_score = cur_score
+
+    k_idx = 0
+    no_improve = 0
+
+    while _t.perf_counter() < deadline and no_improve < max_no_improve:
+        k = neighborhoods[k_idx]
+        # shake: 翻 k 个分量
+        idx = rng.choice(rows, size=min(k, rows), replace=False)
+        arr = cur.copy()
+        arr[idx] = rng.integers(0, cols, size=len(idx))
+        sc = float(_destroyed_value(arr.tolist(), P, v))
+
+        if sc > cur_score + 1e-9:
+            cur = arr
+            cur_score = sc
+            no_improve = 0
+            if cur_score > best_score:
+                best = cur.copy()
+                best_score = cur_score
+            k_idx = 0           # 成功 → 回到最小邻域
+        else:
+            no_improve += 1
+            k_idx = (k_idx + 1) % len(neighborhoods)
+
+    return best.tolist(), float(best_score)
+
+
+def _ant_colony_optimization(P, v, deadline, n_ants=10, alpha=1.0, beta=2.0,
+                              evaporation=0.1, elite_weight=5.0,
+                              Q=1.0, top_pheromone_ratio=0.3):
+    """蚁群优化 ACO：pheromone 矩阵 + 启发式信息。
+
+    τ[i][j] ∈ 初始 τ0 = 0.01
+    每只蚂蚁独立构建解：
+      - 概率 P(i→j) ∝ τ[i][j]^α × η[i][j]^β
+      - η[i][j] = 预期增量收益启发式
+    更新规则：
+      - 信息素蒸发：τ *= (1 - evaporation)
+      - 好解加强：τ[i][j] += Q × Δscore_improve / tot_v
+      - 精英加强：best_sol 的 (i,j) 额外加 elite_weight × Q
+    """
+    import time as _t
+    rows, cols = P.shape
+    rng = np.random.default_rng(20261201)
+
+    τ = np.full((rows, cols), 0.01, dtype=np.float64)
+
+    # 启发式 η：每个单位 i 对目标 j 的预期边际收益
+    # 近似：v[j] × P[i][j]（简化版，不考虑 survival 迭代）
+    η = v[np.newaxis, :] * P
+    η = η + 1e-6   # 避免 0
+
+    best_score = -1e18
+    best_sol = None
+    n_iter = 0
+
+    while _t.perf_counter() < deadline:
+        n_iter += 1
+        # 1) 每只蚂蚁构建解
+        ant_sols = []
+        for _ in range(n_ants):
+            sol = np.zeros(rows, dtype=int)
+            for i in range(rows):
+                # 概率 ∝ τ^α × η^β
+                prob = (τ[i] ** alpha) * (η[i] ** beta)
+                prob /= prob.sum() + 1e-12
+                sol[i] = int(rng.choice(cols, p=prob))
+            sc = float(_destroyed_value(sol.tolist(), P, v))
+            ant_sols.append((sol, sc))
+            if sc > best_score:
+                best_score = sc
+                best_sol = sol.copy()
+
+        # 2) 信息素更新
+        τ *= (1.0 - evaporation)
+
+        # 按分数排序，top_ratio 的好解加强
+        ant_sols.sort(key=lambda x: -x[1])
+        n_top = max(1, int(n_ants * top_pheromone_ratio))
+        total_v = float(v.sum())
+        for sol, sc in ant_sols[:n_top]:
+            Δ = max(0.0, sc - best_score * 0.9) / max(total_v, 1)
+            Δτ = Q * Δ
+            for i in range(rows):
+                τ[i, sol[i]] += Δτ
+
+        # 精英加强：best_sol 额外加
+        if best_sol is not None:
+            for i in range(rows):
+                τ[i, best_sol[i]] += elite_weight * Q
+
+        # 信息素 clamp（防止某些边无限大）
+        τ = np.clip(τ, 1e-6, 1.0)
+
+    return best_sol.tolist(), float(best_score)
+
+
+# ──────────────────────────────────────────────────────────────────────
 # Tabu search (1-opt moves + 2-opt escape on stall)
 # ──────────────────────────────────────────────────────────────────────
 

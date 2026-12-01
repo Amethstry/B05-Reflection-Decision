@@ -93,7 +93,7 @@ class TabuGating:
     N_FEATURES = 4
     FEATURE_NAMES = ['P', 'residual', 'current_target', 'tabu_norm']
 
-    def __init__(self, w=None, b=0.0, alpha=0.4):
+    def __init__(self, w=None, b=0.0, alpha=0.4, pressure_level=0.0):
         if w is None:
             # 合理默认：保守探索
             self.w = np.array([0.5, 0.5, -0.4, -0.4], dtype=np.float64)
@@ -104,7 +104,37 @@ class TabuGating:
                              constant_values=0.0)
             self.w = arr[:self.N_FEATURES].copy()
         self.b = float(b)
-        self.alpha = float(max(0.0, min(1.0, alpha)))   # 残差融合系数
+        self.alpha = float(max(0.0, min(1.0, alpha)))
+        self.pressure_level = float(max(-1.0, min(1.0, pressure_level)))  # ★ v14
+
+    def isomorphic_bias(self, P, v, survival, current_j, tabu_until, it, tenure):
+        """★ v14 同构耦合：计算 LLM 注入到 delta 上的偏置矩阵。
+
+        和 gate_matrix 的区别：
+          gate_matrix → sigmoid(w·f + b) ∈ (0,1) → 权重/剪枝用途
+          isomorphic_bias → w·f + b (不加 sigmoid) → 直接加给 delta
+
+        为什么不加 sigmoid？
+          - sigmoid 把 logits 压到 (0,1) → 只能做幅度调整
+          - 裸 logits 可以是正/负/大/小 → 能真正"拉动"delta 改变方向
+          - 同构耦合需要 LLM 能**覆盖**自然增量（如果需要的话）
+
+        偏置语义：
+          llm_bias[i][j] > 0 → LLM 鼓励 tabu 朝 (i,j) 走
+          llm_bias[i][j] < 0 → LLM 抑制 tabu 朝 (i,j) 走
+          llm_bias[i][j] ≈ 0 → LLM 不干预，tabu 靠自然增量决策
+        """
+        rows, cols = P.shape
+        f0 = P
+        f1 = v[np.newaxis, :] * survival[np.newaxis, :]
+        f2 = (current_j[:, np.newaxis] == np.arange(cols)[np.newaxis, :]).astype(np.float64)
+        remaining = np.maximum(0, tabu_until.astype(np.float64) - float(it))
+        f3 = 1.0 - np.minimum(1.0, remaining / max(1, float(tenure)))
+
+        # 裸 logits（不加 sigmoid！同构耦合的关键）
+        bias = (self.w[0] * f0 + self.w[1] * f1 + self.w[2] * f2 +
+                self.w[3] * f3 + self.b)
+        return bias
 
     def gate_matrix(self, P, v, survival, current_j, tabu_until, it, tenure):
         """构造当前迭代的门控矩阵 G[i][j] ∈ (0, 1)，shape rows × cols。"""
@@ -164,16 +194,24 @@ class TabuGating:
 
     @classmethod
     def from_dict(cls, d):
-        return cls(w=d.get("w"), b=d.get("b", 0.0), alpha=d.get("alpha", 0.4))
+        return cls(w=d.get("w"), b=d.get("b", 0.0), alpha=d.get("alpha", 0.4),
+                   pressure_level=d.get("pressure_level", 0.0))
 
     def copy(self):
-        g = TabuGating(w=self.w.copy(), b=self.b)
+        g = TabuGating(w=self.w.copy(), b=self.b,
+                        pressure_level=getattr(self, 'pressure_level', 0.0))
         g.alpha = getattr(self, 'alpha', 0.4)
         return g
 
+    def to_dict(self):
+        return {"w": self.w.tolist(), "b": float(self.b),
+                "alpha": getattr(self, 'alpha', 0.4),
+                "pressure_level": getattr(self, 'pressure_level', 0.0)}
+
     def __repr__(self):
         return (f"TabuGating(w={self.w.round(2).tolist()}, b={self.b:.2f}, "
-                f"alpha={getattr(self,'alpha',0.4):.2f})")
+                f"alpha={getattr(self,'alpha',0.4):.2f}, "
+                f"pressure={getattr(self,'pressure_level',0.0):+.2f})")
 
 
 def _default_gating(P, v, survival):
@@ -187,6 +225,9 @@ def _default_gating(P, v, survival):
     dest_rate = 1.0 - float(np.mean(survival)) if survival is not None else 0.7
     g = TabuGating()
     g.alpha = 0.4                       # 残差融合：40% 门控 + 60% 原始 tabu
+    # ★ v14: 默认 pressure_level = -1.0 → lambda_llm = 0 → 同构耦合完全关闭
+    # Phase B 里 LLM 显式把 pressure_level 改成正数才启用
+    g.pressure_level = -1.0
 
     # ★ 修复：弱场景 = 稀疏 AND 毁伤差（两个信号都弱才是真弱）
     if density < 1.5 and dest_rate < 0.80:
@@ -782,15 +823,33 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
         delta = add + remove[:, np.newaxis]
         delta[rows_idx, j_old_arr] = -np.inf
 
-        # ★ v11 动态超立方体门控 — 真正的神经元式激活/抑制
-        # 每 tabu 迭代重算 ACTIVE 邻域（门控 top-k 边），
-        # tabu 搜索只在 ACTIVE 里选 best-admissible。
-        # 这不是权重调整，而是邻域图拓扑本身在变。
+        # ★ v14 同构耦合：LLM gate_w/b 直接塑造 delta（目标函数重塑）
+        # 约束：LLM 偏置只做"增量增强"——只加到 natural delta > 0 的位置
+        # → LLM 锦上添花（增强好移动），不颠倒黑白（覆盖自然方向）
         ACTIVE = None
-        if gating is not None:
-            G = gating.gate_matrix(P, v, obj.survival, j_old_arr,
-                                   tabu_until, it, tenure)
-            ACTIVE = gating.active_neighborhood(G, P, obj.survival, ratio=0.30)
+        if gating is not None and hasattr(gating, 'isomorphic_bias'):
+            llm_bias = gating.isomorphic_bias(P, v, obj.survival, j_old_arr,
+                                                tabu_until, it, tenure)
+            # λ ∈ [0, 0.1] 由 pressure_level 控制（温和引导，不主导自然 delta）
+            # 裸 logits (w·f + b) 幅度可达 20-30，自然 delta 最大才 20
+            # → λ 必须极小 (≤0.1) 才能只做"锦上添花"而不覆盖
+            pressure = getattr(gating, 'pressure_level', 0.0)
+            lambda_llm = max(0.0, min(0.1, 0.05 * (1.0 + pressure)))
+            # ★ 方向对齐：natural delta 为正的位置才加 LLM 偏置
+            aligned_bias = np.where(delta > 0, llm_bias, 0.0)
+            delta = delta + lambda_llm * aligned_bias
+            delta[rows_idx, j_old_arr] = -np.inf   # 保持 tabu 位置 -inf
+
+            # ACTIVE top-k 剪枝（pressure 高时辅助）
+            if pressure > 0.2:
+                reachable_mask = P > _EPS
+                reachable_count = int(reachable_mask.sum())
+                k = max(int(reachable_count * 0.30), 1)
+                flat = np.where(reachable_mask.ravel())[0]
+                scores = llm_bias.ravel()[flat]
+                top_idx = flat[np.argpartition(scores, -k)[-k:]]
+                ACTIVE = np.zeros((rows, cols), dtype=bool)
+                ACTIVE.ravel()[top_idx] = True
 
         if use_focus:
             sub = delta[np.ix_(fr, fc)]
@@ -1541,7 +1600,12 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
             llm_b = advice.get("gate_b")
             if llm_w is not None:
                 gating = TabuGating(w=np.asarray(llm_w, dtype=np.float64),
-                                     b=float(llm_b) if llm_b is not None else gating.b)
+                                     b=float(llm_b) if llm_b is not None else gating.b,
+                                     pressure_level=gating.pressure_level)
+            # ★ v14: pressure_level 同步到 gating → 同构耦合强度 λ 自动更新
+            llm_pressure = advice.get("pressure_level")
+            if llm_pressure is not None:
+                gating.pressure_level = float(llm_pressure)
             llm_focus = advice.get("focus_targets", [])
             if llm_focus:
                 merged = list(set((focus_cols_llm or []) + [int(t) for t in llm_focus

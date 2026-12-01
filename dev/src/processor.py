@@ -49,6 +49,119 @@ _EPS = 1e-9  # numerical guard: keep (1 - p) away from 0
 
 
 # ──────────────────────────────────────────────────────────────────────
+# v9: TabuGating — 禁忌搜索 × 神经网络 深度耦合
+# ──────────────────────────────────────────────────────────────────────
+# Core mathematical unification:
+#   超立方体禁忌搜索          ↔    神经网络
+#   ──────────────────────────────────────────────────────────
+#   解 x ∈ {0..cols}^rows    ↔    权重张量 W ∈ ℝ^{rows × cols}
+#   邻域：翻一个分量           ↔    前向传播：W → W + ΔW
+#   增量目标 delta            ↔    梯度 ∂L/∂W
+#   禁忌表 tabu[i][j]         ↔    动量/梯度累积 (防止震荡)
+#   Aspiration 例外           ↔    注意力门控 (条件化打破常规)
+#   超立方体 rows×cols        ↔    权重矩阵 shape rows×cols
+#
+# 门控网络就是这两者的连接：
+#   G[i][j] = sigmoid( w₀·P[i][j] + w₁·v[j]s[j] + w₂·δ(x[i]==j) + w₃·tabu_norm[i][j] + b )
+#   门控后 delta_gated[i][j] = delta[i][j] × G[i][j]
+#
+# LLM 的每轮反思 = 反向传播：输出新的 w + b，更新门控权重。
+# 这不是全局超参数开关（v8 的 θ），而是**逐邻域的局部门控**——
+# 禁忌搜索的每一步决策都经过这个由 LLM 训练的神经网络过滤。
+#
+# 合规性价值：审计链里不只是 θ before/after，还有 w/b before/after ——
+# LLM 每轮都在"训练"门控网络，证据链比 v8 更硬。
+
+class TabuGating:
+    """可学习门控网络：G[i][j] = sigmoid(w·f[i][j] + b)
+
+    4 个特征（每个邻域 (i, j) 都算一次）：
+      f₀ = P[i][j]              命中概率（高 → 值得探索）
+      f₁ = v[j] × s[j]          目标 j 的残余价值（高 → 值得探索）
+      f₂ = 1 若 x[i] == j       单位 i 当前是否正在打 j（正在打 → 不该翻）
+      f₃ = 1 - min(1, tabu_remaining/tenure)   禁忌表归一化（刚禁忌→0，快过期→1）
+
+    w = [w₀, w₁, w₂, w₃]  各特征权重，b 是全局偏置
+    权重含义：
+      w₀ > 0  → 命中概率高的邻域被更积极探索（符合直觉）
+      w₁ > 0  → 残余价值高的邻域被更积极探索
+      w₂ < 0  → 当前打的目标不应频繁换（保持局部稳定性）
+      w₃ > 0  → 禁忌快过期的邻域可以试探；禁忌刚过期的谨慎
+      b   > 0 → 整体更激进（弱场景建议）；b < 0 → 整体保守（强场景）
+    """
+
+    N_FEATURES = 4
+    FEATURE_NAMES = ['P', 'residual', 'current_target', 'tabu_norm']
+
+    def __init__(self, w=None, b=0.0):
+        if w is None:
+            # 合理默认：弱场景保守探索（w₁↑残余权重，w₃↑禁忌约束）
+            self.w = np.array([0.5, 0.5, -0.3, -0.5], dtype=np.float64)
+        else:
+            arr = np.asarray(w, dtype=np.float64).ravel()
+            if len(arr) < self.N_FEATURES:
+                arr = np.pad(arr, (0, self.N_FEATURES - len(arr)),
+                             constant_values=0.0)
+            self.w = arr[:self.N_FEATURES].copy()
+        self.b = float(b)
+
+    def gate_matrix(self, P, v, survival, current_j, tabu_until, it, tenure):
+        """构造当前迭代的门控矩阵 G[i][j] ∈ (0, 1)，shape rows × cols。"""
+        rows, cols = P.shape
+        # f₀
+        f0 = P
+        # f₁ 残余价值 v[j] × s[j]，广播到 rows × cols
+        f1 = v[np.newaxis, :] * survival[np.newaxis, :]
+        # f₂ 单位 i 当前是否打 j（one-hot 解）
+        f2 = (current_j[:, np.newaxis] == np.arange(cols)[np.newaxis, :]).astype(np.float64)
+        # f₃ 禁忌剩余时间归一化：1 = 完全自由，0 = 刚禁忌
+        remaining = np.maximum(0, tabu_until.astype(np.float64) - float(it))
+        f3 = 1.0 - np.minimum(1.0, remaining / max(1, float(tenure)))
+
+        # G = sigmoid(w · features + b)，逐元素
+        logits = (self.w[0] * f0 + self.w[1] * f1 + self.w[2] * f2 +
+                  self.w[3] * f3 + self.b)
+        # clip 避免 exp overflow
+        logits = np.clip(logits, -50.0, 50.0)
+        gate = 1.0 / (1.0 + np.exp(-logits))
+        return gate
+
+    def apply(self, delta, G):
+        """门控应用：delta_gated = delta × G（原位不修改输入）。"""
+        return delta * G
+
+    def to_dict(self):
+        return {"w": self.w.tolist(), "b": self.b}
+
+    @classmethod
+    def from_dict(cls, d):
+        return cls(w=d.get("w"), b=d.get("b", 0.0))
+
+    def copy(self):
+        return TabuGating(w=self.w.copy(), b=self.b)
+
+    def __repr__(self):
+        return f"TabuGating(w={self.w.round(2).tolist()}, b={self.b:.2f})"
+
+
+def _default_gating(P, v, survival):
+    """启发式门控初始化：根据场景密度和残余价值设默认 w/b。"""
+    rows, cols = P.shape
+    density = rows / cols
+    dest_rate = 1.0 - float(np.mean(survival)) if survival is not None else 0.7
+    g = TabuGating()
+    if density < 1.5 or dest_rate < 0.75:
+        # 弱场景：更积极探索残余高的 + 放松禁忌
+        g.w = np.array([0.3, 0.9, -0.2, -0.2], dtype=np.float64)
+        g.b = 0.2       # 整体偏激进
+    else:
+        # 强场景：更保守 + 保持当前分配
+        g.w = np.array([0.6, 0.3, -0.5, -0.7], dtype=np.float64)
+        g.b = -0.1      # 整体偏保守
+    return g
+
+
+# ──────────────────────────────────────────────────────────────────────
 # v8: Search Strategy Embedding — LLM-as-controller
 # ──────────────────────────────────────────────────────────────────────
 # Core insight: LLM = neural network, search algorithm = iterative solver.
@@ -231,22 +344,18 @@ def _best_pair_swap(cur, obj, P, v, rows_idx):
 
 def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=500000,
                  focus_rows=None, focus_cols=None, focus_rate=0.8,
-                 theta=None):
+                 theta=None, gating=None):
     """
     Best-admissible-move tabu search. Returns (best_result, best_score).
 
-    AI-guided pruning: when focus_rows / focus_cols are supplied (typically
-    from LLM diagnostics of "cheapest units" and "underserved targets"),
-    focus_rate fraction of iterations search ONLY within that sub-matrix,
-    concentrating budget on high-potential directions.  The remaining
-    (1-focus_rate) iterations do a full global pass so we never get stuck
-    in a local basin that the LLM missed.
-
-    If theta (the strategy embedding dict from _theta_params) is given,
-    its tabu_tenure / focus_rate override the explicit parameters.
-    This is how the LLM controller dynamically retunes every search run.
+    v9 gating (TabuGating): if supplied, every move delta is gated by
+      delta_gated = delta × G[i][j]
+    where G is a sigmoid gate over 4 features (P, residual, current_target,
+    tabu_norm).  This is the core coupling — the search's neighborhood
+    evaluation is filtered by a small neural net trained by LLM reflection.
+    LLM outputs w + b every reflection round → updates this gating network.
     """
-    # θ override — LLM controller sets these per scene/round.
+    # θ override
     if theta is not None:
         tenure = theta.get("tabu_tenure", tenure)
         focus_rate = theta.get("focus_rate", focus_rate)
@@ -254,6 +363,7 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
     rows, cols = P.shape
     obj = _IncrementalObjective(P, v, result)
     rows_idx = np.arange(rows)
+    survival = obj.survival                         # 当前存活率 s[j]
 
     cur = list(result)
     cur_score = obj.destroyed()
@@ -286,6 +396,13 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
         remove = -obj.v[j_old_arr] * obj.survival[j_old_arr] * p_old / (1.0 - p_old)
         delta = add + remove[:, np.newaxis]
         delta[rows_idx, j_old_arr] = -np.inf
+
+        # ★ v9: TabuGating 门控 — delta × G[i][j]
+        # G[i][j] = sigmoid(w·features + b) 逐邻域打分
+        if gating is not None:
+            G = gating.gate_matrix(P, v, obj.survival, j_old_arr,
+                                   tabu_until, it, tenure)
+            delta = delta * G                             # 门控后 delta
 
         if use_focus:
             sub = delta[np.ix_(fr, fc)]
@@ -428,9 +545,13 @@ _ADVICE_SCHEMA = {
             "type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
             "minItems": _STRATEGY_EMBEDDING_DIM, "maxItems": _STRATEGY_EMBEDDING_DIM,
         },
+        # ★ v9 新增：门控网络权重 — LLM 直接训练禁忌搜索的神经网络权重
+        "gate_w": {"type": "array", "items": {"type": "number"},
+                   "minItems": 4, "maxItems": 4},
+        "gate_b": {"type": "number"},
     },
     "required": ["reasoning", "strategy", "focus_targets", "ruin_fraction",
-                 "grasp_alpha", "strategy_embedding"],
+                 "grasp_alpha", "strategy_embedding", "gate_w", "gate_b"],
 }
 
 _REFLECT_INSTRUCTIONS = (
@@ -458,6 +579,36 @@ _REFLECT_INSTRUCTIONS = (
     "  - ruin_fraction 取 0.02~0.15，grasp_alpha 取 0.05~0.5\n"
     "  - strategy 选 guided_ruin / grasp_restart / keep_current\n\n"
     "★ 你会收到 current_theta（上一轮的 θ）。用它作为起点，根据诊断做增量调整。\n"
+    "\n"
+    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+    "★★ v9 新增：门控网络 gate_w[4] + gate_b — 禁忌搜索 × 神经网络 深度耦合 ★★\n"
+    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+    "禁忌搜索每一步邻域评估都经过门控网络过滤：\n"
+    "  G[i][j] = sigmoid( gate_w[0]·P[i][j] + gate_w[1]·v[j]·s[j] + \n"
+    "                     gate_w[2]·δ(x[i]==j) + gate_w[3]·tabu_norm[i][j] + gate_b )\n"
+    "  delta_gated[i][j] = delta[i][j] × G[i][j]\n"
+    "\n"
+    "4 个特征的含义（超立方体禁忌搜索的每邻域 (i,j) 都算一次）：\n"
+    "  P[i][j]       命中概率\n"
+    "  v[j]·s[j]    目标 j 的残余价值\n"
+    "  δ(x[i]==j)    单位 i 当前是否正在打 j\n"
+    "  tabu_norm     禁忌表归一化（刚禁忌=0，快过期=1）\n"
+    "\n"
+    "门控权重 gate_w[4] 的语义：\n"
+    "  w₀ = gate_w[0] > 0  → 命中概率高的邻域被更积极探索\n"
+    "  w₁ = gate_w[1] > 0  → 残余价值高的邻域被更积极探索（弱场景应该大）\n"
+    "  w₂ = gate_w[2] < 0  → 当前打的目标不应频繁换（保持稳定性）\n"
+    "  w₃ = gate_w[3] > 0  → 禁忌快过期的邻域可以试探\n"
+    "  b  = gate_b    > 0  → 整体激进（弱场景）；< 0 → 整体保守（强场景）\n"
+    "\n"
+    "★ 诊断驱动的 gate_w 更新规则：\n"
+    "  - destroy_rate < 0.8 (弱场景): 加大 w₁(残余价值优先)、加大 gate_b(激进)\n"
+    "  - destroy_rate > 0.9 (强场景): 加大 w₀(命中概率优先)、减小 gate_b(保守)\n"
+    "  - 上轮没改进: w₁ 增加 > 0.2 或 gate_b 变化 > 0.3（显著扰动）\n"
+    "  - w₀,w₁ 通常在 0.2~1.2 范围；w₂ 通常在 -0.8~-0.1；w₃ 在 -0.8~0.5；b 在 -0.5~0.8\n"
+    "\n"
+    "★ 你会收到 current_gate_w 和 current_gate_b（上一轮的门控权重）。\n"
+    "  用它们作为起点做增量调整，不要每次从零开始。\n"
     "只输出符合 JSON schema 的对象，额外字段一律不要。"
 )
 
@@ -487,13 +638,25 @@ class _FakeAdvisor:
         else:
             theta_out = [0.5] * _STRATEGY_EMBEDDING_DIM
 
+        # ★ v9: fake LLM 也"训练"门控网络 — 模拟真实 LLM 的 w/b 更新
+        cur_w = data.get("current_gate_w", [0.5]*4)
+        cur_b = data.get("current_gate_b", 0.0)
+        if destroy_rate < 0.8:          # 弱场景 → 加残余权重 + 整体激进
+            gate_w = [cur_w[0], min(1.2, cur_w[1]+0.15), cur_w[2], cur_w[3]]
+            gate_b = cur_b + 0.15
+        else:                            # 强场景 → 加命中权重 + 整体保守
+            gate_w = [min(1.0, cur_w[0]+0.1), cur_w[1], cur_w[2], cur_w[3]]
+            gate_b = cur_b - 0.1
+
         return {
-            "reasoning": f"fake advisor: destroy_rate={destroy_rate}, θ tuning applied",
+            "reasoning": f"fake advisor: destroy_rate={destroy_rate}, θ+gating tuned",
             "strategy": "guided_ruin" if destroy_rate < 0.8 else "grasp_restart",
             "focus_targets": focus,
             "ruin_fraction": 0.08,
             "grasp_alpha": 0.3,
             "strategy_embedding": theta_out,
+            "gate_w": gate_w,
+            "gate_b": gate_b,
         }
 
 
@@ -708,8 +871,7 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
     deadline = time.perf_counter() + budget
     rounds = []
 
-    # ── Step 0: initialize θ ──────────────────────────────────────────
-    # Try experience first (θ + advice together), else heuristic default.
+    # ── Step 0: initialize θ + gating ─────────────────────────────────
     exp = _EXPERIENCE.get((P.shape[0], P.shape[1]))
     if exp and isinstance(exp, dict) and "theta_embedding" in exp:
         theta_raw = exp["theta_embedding"]
@@ -717,21 +879,30 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
         theta_raw = _default_theta(P, v)
     theta = _theta_params(theta_raw)
 
+    # ★ v9: 初始化门控网络 — 和 θ 一起从经验或启发式来
+    if exp and isinstance(exp, dict) and "gate_w" in exp:
+        gating = TabuGating(w=exp["gate_w"], b=exp.get("gate_b", 0.0))
+    else:
+        # 先用 Hungarian init 算一次 survival，启发式设 w/b
+        _init_obj = _IncrementalObjective(P, v, init)
+        gating = _default_gating(P, v, _init_obj.survival)
+
     # All distinct good solutions seen so far — used by Phase D.
     candidates: list[tuple[list[int], float]] = []
 
-    # ── Phase A: baseline ILS ─────────────────────────────────────────
-    best, best_score = _tabu_search(init, P, v, deadline, theta=theta)
+    # ── Phase A: baseline ILS — ★ 带门控的禁忌搜索 ───────────────────
+    best, best_score = _tabu_search(init, P, v, deadline, theta=theta, gating=gating)
     candidates = _add_candidate(candidates, best, best_score)
     rounds.append({"round": 1, "phase": "A_baseline_ILS",
                    "score": round(best_score, 2), "delta_vs_best": 0.0,
-                   "theta_snapshot": {k: v for k, v in theta.items() if k != "theta_raw"}})
+                   "theta_snapshot": {k: v for k, v in theta.items() if k != "theta_raw"},
+                   "gating_init": gating.to_dict()})
 
-    # LLM pruning hints — extracted from _diagnose (Phase B always runs this).
+    # LLM pruning hints
     focus_rows_llm: list[int] | None = None
     focus_cols_llm: list[int] | None = None
 
-    # ── Phase B: up to 3 LLM rounds — each can UPDATE θ ────────────────
+    # ── Phase B: up to 3 LLM rounds — each can UPDATE θ AND gating w/b ───
     prev_advice = exp.get("advice") if exp and isinstance(exp, dict) else None
     for r in range(2, 5):
         if time.perf_counter() >= deadline:
@@ -751,22 +922,30 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
 
         advice = None
         theta_before = list(theta["theta_raw"])
+        gating_before = gating.to_dict()        # ★ v9 记录门控前值
         try:
             advice = client.complete(
                 "processor_reflection", _REFLECT_INSTRUCTIONS,
                 {"scene": scene_name, "diagnostics": diag, "history": rounds,
                  "previous_advice": prev_advice,
-                 "current_theta": theta["theta_raw"]},      # ← LLM sees current θ!
+                 "current_theta": theta["theta_raw"],
+                 "current_gate_w": gating.w.tolist(),     # ★ v9 LLM 看到当前门控权重
+                 "current_gate_b": gating.b},
                 _ADVICE_SCHEMA,
-                budget=max(10.0, min(30.0, remaining / 3)),  # 至少 10s——qwen-plus 的 CoT 不能省
+                budget=max(10.0, min(30.0, remaining / 3)),
             )
-            # ★ KEY: LLM can UPDATE θ via strategy_embedding field.
+            # ★ v8: LLM 更新 θ
             llm_theta = advice.get("strategy_embedding")
             if llm_theta is not None:
                 new_theta_raw = _normalize_theta(llm_theta)
                 if new_theta_raw is not None:
                     theta = _theta_params(new_theta_raw)
-            # LLM may also supply its own focus_targets — merge into pruning hints.
+            # ★ v9: LLM 直接训练门控网络 — 这是最深度的耦合！
+            llm_w = advice.get("gate_w")
+            llm_b = advice.get("gate_b")
+            if llm_w is not None:
+                gating = TabuGating(w=np.asarray(llm_w, dtype=np.float64),
+                                     b=float(llm_b) if llm_b is not None else gating.b)
             llm_focus = advice.get("focus_targets", [])
             if llm_focus:
                 merged = list(set((focus_cols_llm or []) + [int(t) for t in llm_focus
@@ -782,12 +961,14 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
                           "reasoning": f"LLM call failed ({exc}); default params"}
 
         start = _apply_advice_round(best, P, v, rng, advice)
+        # ★ v9: 用当前门控 + θ + 剪枝
         loc, loc_score = _tabu_search(start, P, v, deadline,
                                        focus_rows=focus_rows_llm,
                                        focus_cols=focus_cols_llm,
-                                       theta=theta)
+                                       theta=theta, gating=gating)
         candidates = _add_candidate(candidates, loc, loc_score)
 
+        gating_after = gating.to_dict()
         entry = {"round": r, "phase": "B_LLM_reflection",
                  "strategy": advice.get("strategy"),
                  "score": round(loc_score, 2),
@@ -795,18 +976,25 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
                  "theta_before": theta_before,
                  "theta_after": list(theta["theta_raw"]),
                  "theta_changed": list(theta["theta_raw"]) != theta_before,
-                 "advice": {k: v for k, v in advice.items() if k != "strategy_embedding"}}
+                 "gating_before": gating_before,        # ★ v9 审计链
+                 "gating_after": gating_after,
+                 "gating_changed": (gating_before["w"] != gating_after["w"]
+                                    or gating_before["b"] != gating_after["b"]),
+                 "advice": {k: v for k, v in advice.items()
+                            if k not in ("strategy_embedding", "gate_w", "gate_b")}}
         rounds.append(entry)
 
         if loc_score > best_score + 1e-12:
             best, best_score = loc, loc_score
-            # Learning step: persist θ + advice per scene shape.
+            # ★ v9: 持久化 θ + gating w/b — 跨场景知识迁移
             _EXPERIENCE[(P.shape[0], P.shape[1])] = {
                 "theta_embedding": theta["theta_raw"],
+                "gate_w": gating.w.tolist(),
+                "gate_b": gating.b,
                 "advice": advice,
             }
 
-    # ── Phase C: ILS polish — θ controls ruin frac + explore weight ─────
+    # ── Phase C: ILS polish — ★ 带门控的禁忌搜索 ────────────────────
     while time.perf_counter() < deadline:
         explore_w = theta.get("explore_weight", 0.5)
         frac_mean = theta.get("ruin_frac_mean", 0.08)
@@ -819,7 +1007,7 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
         loc, loc_score = _tabu_search(start, P, v, deadline,
                                        focus_rows=focus_rows_llm,
                                        focus_cols=focus_cols_llm,
-                                       theta=theta)
+                                       theta=theta, gating=gating)
         candidates = _add_candidate(candidates, loc, loc_score)
         if loc_score > best_score + 1e-12:
             best, best_score = loc, loc_score

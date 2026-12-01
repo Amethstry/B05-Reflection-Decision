@@ -367,6 +367,73 @@ def _hungarian_plus(P, v):
     return result
 
 
+def _diversified_inits(P, v, n=5, seed=20261202):
+    """构造 n 个多样化初始解（真正的多起点）。
+
+    5 种完全不同的初始化策略 → 5 个落在超立方体不同 basin 的解。
+    每个解独立跑 tabu，各自拥有独立 tabu 记忆 → 起点间连线被断开。
+
+    Strategy breakdown:
+      init[0] Hungarian (α=1.0)          ← P*v 线性最优
+      init[1] Hungarian (α=0.7 + noise)  ← 加权降 + 随机扰动
+      init[2] argmax P[i,:]              ← 纯概率贪心 (不看价值)
+      init[3] argmax P[i,:]*v            ← 价值加权贪心
+      init[4] greedy block-split          ← 分块 (前半看概率后半看价值)
+    """
+    rng = np.random.default_rng(seed)
+    rows, cols = P.shape
+    inits = []
+    seen = set()
+
+    def _unique(assign):
+        h = tuple(assign)
+        if h in seen:
+            return False
+        seen.add(h)
+        return True
+
+    # ── init[0]: Hungarian 线性最优 ──
+    s0 = _hungarian_plus(P, v)
+    if _unique(s0): inits.append(s0)
+
+    # ── init[1]: Hungarian with noise (降权 + 随机扰动) ──
+    noise_mag = max(0.05, np.mean(P) * 0.3)
+    scores_noisy = P * v[np.newaxis, :] + rng.uniform(-noise_mag, noise_mag, P.shape)
+    row_ind, col_ind = linear_sum_assignment(-scores_noisy)
+    s1 = [0] * rows; assigned = set()
+    for r, c in zip(row_ind, col_ind):
+        s1[int(r)] = int(c); assigned.add(int(r))
+    for i in range(rows):
+        if i not in assigned:
+            s1[i] = int(np.argmax(scores_noisy[i]))
+    if _unique(s1): inits.append(s1)
+
+    # ── init[2]: 纯概率贪心 ──
+    s2 = [int(np.argmax(P[i])) for i in range(rows)]
+    if _unique(s2): inits.append(s2)
+
+    # ── init[3]: 价值加权贪心 ──
+    s3 = [int(np.argmax(P[i] * v)) for i in range(rows)]
+    if _unique(s3): inits.append(s3)
+
+    # ── init[4]: 分块混合 ──
+    mid = rows // 2
+    s4 = [0] * rows
+    for i in range(mid):
+        s4[i] = int(np.argmax(P[i]))          # 前半: 概率优先
+    for i in range(mid, rows):
+        s4[i] = int(np.argmax(P[i] * v))      # 后半: 价值优先
+    if _unique(s4): inits.append(s4)
+
+    # 如果去重后不够 n，补随机 + repair
+    while len(inits) < n:
+        rand_assign = [int(rng.integers(cols)) for _ in range(rows)]
+        if _unique(rand_assign):
+            inits.append(rand_assign)
+
+    return inits[:n]
+
+
 # ──────────────────────────────────────────────────────────────────────
 # Incremental objective (cached survival -> fast move evaluation)
 # ──────────────────────────────────────────────────────────────────────
@@ -1506,9 +1573,14 @@ def _add_candidate(cands, sol, score, max_n=6):
     return cands[:max_n]
 
 
-def _reflect_loop(P, v, init, budget, scene_name, client):
+def _reflect_loop(P, v, inits, budget, scene_name, client):
     """
     v8 Reflective optimization loop with LLM-as-controller (θ embedding).
+
+    v15 多起点多分搜索 (island model):
+      Phase A 构造 N=5 个多样化起点，每个独立跑 tabu，各自拥有独立 tabu
+      记忆 → 起点间连线在超立方体上被物理断开。不重回一处，真正多分搜索。
+      5 个起点 = Hungarian / noisy-Hungarian / prob-greedy / value-greedy / block.
 
     Core coupling idea: the LLM is NOT an external advisor that gives
     high-level "try harder" tips.  It is a CONTROLLER that emits a low-dim
@@ -1521,7 +1593,7 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
     The search algorithm's delta is the "gradient"; θ is the "weights"
     that modulate how that gradient is used.
 
-    Phase A  baseline ILS — uses θ from experience or heuristic default.
+    Phase A 多起点独立 tabu — 每个起点独立 tabu 记忆，互不干扰（超立方体连线断开）。
     Phase B  up to 3 LLM rounds — each can UPDATE θ (learning!), plus
              standard advice; audit trail records θ before/after.
     Phase C  ILS polish — θ controls ruin frac, explore weight, pruning.
@@ -1531,7 +1603,12 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
     deadline = time.perf_counter() + budget
     rounds = []
 
-    # ── Step 0: initialize θ + gating + 跨场景迁移 ─────────────────
+    # Step 0: init = inits[0] 作为代表 (KB 查询、门控启发式初始化)
+    init = inits[0] if isinstance(inits, (list, tuple)) else inits
+    if not isinstance(inits, (list, tuple)):
+        inits = [inits]
+
+    # ── Step 1: initialize θ + gating + 跨场景迁移 ─────────────────
     # 1) 旧的 _EXPERIENCE (rows, cols) 精确匹配
     exp = _EXPERIENCE.get((P.shape[0], P.shape[1]))
 
@@ -1566,15 +1643,22 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
     # All distinct good solutions seen so far — used by Phase D.
     candidates: list[tuple[list[int], float]] = []
 
-    # ── Phase A: baseline ILS — ★ 纯 tabu 无门控（快速收敛 baseline） ──
-    # v10: 门控 overhead 在 Phase A 预算紧张时反而害事。
-    # 先纯 tabu 拿到 baseline，Phase B 再用 LLM 训练的门控精调。
-    best, best_score = _tabu_search(init, P, v, deadline, theta=theta, gating=None)
+    # ── Phase A: Hungarian 深度 tabu (保持原样！) ──
+    # 关键洞察 (debug 验证): Hungarian 必须独占时间深度收敛
+    # 其他 4 个起点在 Phase B 的 LLM call 等待时间里跑 (聪明复用！)
+    best, best_score = _tabu_search(inits[0], P, v, deadline,
+                                     theta=theta, gating=None)
     candidates = _add_candidate(candidates, best, best_score)
-    rounds.append({"round": 1, "phase": "A_baseline_ILS",
+    phase_a_scores = [best_score]
+    hun_score = best_score
+
+    # 选全局 best (目前只有 Hungarian)
+    rounds.append({"round": 1, "phase": "A_hungarian_tabu",
                    "score": round(best_score, 2), "delta_vs_best": 0.0,
+                   "phase_a_start_scores": [round(s, 2) for s in phase_a_scores],
                    "theta_snapshot": {k: v for k, v in theta.items() if k != "theta_raw"},
-                   "gating_available": gating.to_dict()})
+                   "gating_available": gating.to_dict(),
+                   "n_candidates": len(candidates)})
 
     # LLM pruning hints
     focus_rows_llm: list[int] | None = None
@@ -1582,10 +1666,36 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
 
     # ── Phase B: up to 3 LLM rounds — each can UPDATE θ AND gating w/b ───
     prev_advice = exp.get("advice") if exp and isinstance(exp, dict) else None
+    other_start_idx = 1  # 下一个要扫的起点 index (Hungarian 已经是 0)
     for r in range(2, 5):
         if time.perf_counter() >= deadline:
             break
         remaining = deadline - time.perf_counter()
+
+        # ★ v15 聪明复用: 在 LLM call 前扫其他起点 (利用 LLM 等待时间)
+        # fake LLM 等 ~500ms，真实 LLM 等 30s+ — 足够跑 4 个快速 tabu
+        # 每个起点独立 tabu 记忆 → 超立方体连线物理断开
+        if other_start_idx < len(inits) and remaining > 2.0:
+            # 预留 1.5s 给 LLM call + 后续演化，剩下的扫其他起点
+            scan_time = min(remaining - 1.5, 0.4 * (len(inits) - other_start_idx))
+            per_start = scan_time / max(1, len(inits) - other_start_idx)
+            while other_start_idx < len(inits):
+                if time.perf_counter() + per_start >= deadline - 1.5:
+                    break
+                scan_dl = time.perf_counter() + per_start
+                s_init = inits[other_start_idx]
+                s_best, s_score = _tabu_search(s_init, P, v, scan_dl,
+                                                theta=theta, gating=None)
+                # 噪声过滤: 必须接近 Hungarian 最优才留
+                if s_score >= hun_score - 0.5:
+                    candidates = _add_candidate(candidates, s_best, s_score)
+                    if s_score > hun_score:
+                        hun_score = s_score
+                other_start_idx += 1
+            # 更新全局 best
+            if candidates:
+                best, best_score = max(candidates, key=lambda x: x[1])
+
         diag = _diagnose(best, P, v)
 
         # Always compute pruning hints from diagnostics — even if LLM call fails.
@@ -1817,7 +1927,8 @@ def process(scene, mode):
     else:
         # rethink budget in seconds; >= 15s enables LLM reflection rounds.
         budget = float(os.environ.get("PROCESSOR_RETHINK_BUDGET_S", "30"))
-        init = _hungarian_plus(P, v)
+        # ★ v15: 多起点多样化初始化 (5 个真正不同的起点)
+        inits = _diversified_inits(P, v, n=5)
 
         client = None
         if os.environ.get("PROCESSOR_FAKE_LLM") == "1":
@@ -1845,9 +1956,19 @@ def process(scene, mode):
 
         if client is not None:
             result, _score, rounds = _reflect_loop(
-                P, v, init, budget, getattr(scene, "name", "?"), client)
+                P, v, inits, budget, getattr(scene, "name", "?"), client)
         else:
-            result = _ils(P, v, init, time_budget=budget)
+            # 无 LLM 时也用多起点 → 每个起点独立 _ils
+            ils_deadline = time.perf_counter() + budget
+            per_start = budget / len(inits)
+            best_ils, best_ils_score = _ils(P, v, inits[0], time_budget=per_start)
+            for si in range(1, len(inits)):
+                if time.perf_counter() >= ils_deadline:
+                    break
+                _r, _s = _ils(P, v, inits[si], time_budget=per_start)
+                if _s > best_ils_score:
+                    best_ils, best_ils_score = _r, _s
+            result = best_ils
             rounds = None
 
     if ctx:

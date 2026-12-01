@@ -385,6 +385,155 @@ def _best_pair_swap(cur, obj, P, v, rows_idx):
 
 
 # ──────────────────────────────────────────────────────────────────────
+# v12: Evolver — 超立方体上的演化策略 + LLM 调控
+# ──────────────────────────────────────────────────────────────────────
+# Core mathematical unification:
+#   超立方体解空间 {0..cols}^rows  ≡  演化搜索图
+#   解 x (一个点)                    ≡  个体 (individual)
+#   翻 k 个分量 (一条路径)           ≡  mutation event
+#   两段拼接 (两条路径合流)          ≡  crossover
+#   destroy_rate 低                 ≡  环境压力大 → mutation_rate ↑
+#   邻域 delta                      ≡  fitness gradient
+#   LLM 调控 pressure / μ / elite   ≡  自然选择 + 演化压力注入
+#
+# LLM 的角色不再是"教练"(v5) 或"控制器"(v8) 或"门控权重"(v9/v11)，
+# 而是**演化过程的调控者**：决定种群怎么变异、选择压力多大、
+# 什么时候应该激进探索 vs 保守利用。
+# 这是更深层的耦合——LLM 改变演化的动态，而不只是超参数。
+
+class EvolverPressure:
+    """LLM 调控演化压力的结构化输出。
+
+    pressure_level ∈ [-1, 1]:
+      +1 高压  → 大突变率 μ=0.15, 低精英比 elite_ratio=0.15, 鼓励多样性
+        适用于：destroy_rate < 0.85，存在大改进空间
+       0 常压  → μ=0.08, elite_ratio=0.25
+      -1 低压  → 小突变率 μ=0.03, 高精英比 elite_ratio=0.50, 集中利用
+        适用于：destroy_rate > 0.92，接近结构天花板
+
+    mutation_rate ∈ [0, 0.25]: 每个体翻几个分量的期望比例
+    elite_ratio  ∈ [0.1, 0.6]: (μ+λ) 里保留精英的比例
+    focus_targets: LLM 诊断的高潜力目标 → 定向变异方向
+    """
+
+    def __init__(self, pressure_level=0.0, mutation_rate=None,
+                 elite_ratio=None, focus_targets=None):
+        self.pressure_level = float(max(-1.0, min(1.0, pressure_level)))
+        # 自动映射（LLM 可以显式覆盖）
+        if mutation_rate is None:
+            self.mutation_rate = 0.08 + 0.07 * self.pressure_level
+        else:
+            self.mutation_rate = float(mutation_rate)
+        if elite_ratio is None:
+            self.elite_ratio = 0.25 - 0.15 * self.pressure_level
+        else:
+            self.elite_ratio = float(elite_ratio)
+        self.focus_targets = list(focus_targets or [])
+
+    def to_dict(self):
+        return {"pressure_level": self.pressure_level,
+                "mutation_rate": round(self.mutation_rate, 4),
+                "elite_ratio": round(self.elite_ratio, 4),
+                "focus_targets": self.focus_targets}
+
+
+def _mutate_individual(cur, P, v, rng, rate, focus_targets=None):
+    """变异：翻 ceil(rows × rate) 个分量。focus_targets 里的目标优先翻。"""
+    rows = len(cur)
+    k = max(1, int(np.ceil(rows * rate)))
+    arr = np.asarray(cur, dtype=int)
+
+    if focus_targets:
+        # 优先从 focus_targets 里选新目标
+        valid_targets = [t for t in focus_targets if t < P.shape[1]]
+        if valid_targets and rng.random() < 0.6:
+            # 选 k 个单位翻到 focus 目标
+            idx = rng.choice(rows, size=min(k, rows), replace=False)
+            new_js = rng.choice(valid_targets, size=len(idx))
+            arr[idx] = new_js
+        else:
+            idx = rng.choice(rows, size=k, replace=False)
+            arr[idx] = rng.integers(0, P.shape[1], size=k)
+    else:
+        idx = rng.choice(rows, size=k, replace=False)
+        arr[idx] = rng.integers(0, P.shape[1], size=k)
+    return arr.tolist()
+
+
+def _crossover_two_points(x1, x2, rng):
+    """两段 row-based crossover：随机选两个切点，中间段交换。"""
+    rows = len(x1)
+    p1, p2 = sorted(rng.choice(rows + 1, size=2, replace=False))
+    out = list(x1)
+    out[p1:p2] = list(x2[p1:p2])
+    return out
+
+
+def _evolve_population(P, v, deadline, population, pressure, rng,
+                       refine=True, refine_tenure=10, max_time_frac=0.4):
+    """核心演化循环：种群 × pressure → 更好的种群。
+
+    population: list of (result_list, score) tuples
+    pressure: EvolverPressure (LLM 调控)
+    refine: 是否用 tabu 优化每个新个体（默认开）
+    max_time_frac: 演化最多花 deadline 剩余时间的这个比例
+
+    Returns: new_population, best_solution, best_score
+    """
+    import time as _t
+    rows, cols = P.shape
+    elite_k = max(2, int(len(population) * pressure.elite_ratio))
+
+    # 1) 构建父代 + 生成子代
+    parents = sorted(population, key=lambda x: -x[1])[:elite_k]
+    new_individuals = []
+
+    # 生成 (len(population) - elite_k) 个子代
+    n_offspring = len(population) - elite_k
+    for _ in range(n_offspring):
+        if rng.random() < 0.6:
+            # mutation（概率更高）
+            parent = parents[rng.integers(0, len(parents))][0]
+            child = _mutate_individual(parent, P, v, rng,
+                                       pressure.mutation_rate,
+                                       pressure.focus_targets)
+        else:
+            # crossover
+            p1 = parents[rng.integers(0, len(parents))][0]
+            p2 = parents[rng.integers(0, len(parents))][0]
+            child = _crossover_two_points(p1, p2, rng)
+            child = _mutate_individual(child, P, v, rng,
+                                        pressure.mutation_rate * 0.5,
+                                        pressure.focus_targets)
+        score = float(_destroyed_value(child, P, v))
+        new_individuals.append((child, score))
+
+    # 2) tabu refine 子代（局部优化）
+    if refine:
+        refine_deadline = min(deadline, _t.perf_counter() + max_time_frac * (deadline - _t.perf_counter()))
+        for i, (child, score) in enumerate(new_individuals):
+            if _t.perf_counter() >= refine_deadline:
+                break
+            try:
+                refined, rscore = _tabu_search(child, P, v, refine_deadline,
+                                                tenure=refine_tenure,
+                                                stall_limit=200,
+                                                max_iter=50000,
+                                                focus_rate=0.7)
+                if rscore > score + 1e-9:
+                    new_individuals[i] = (refined, float(rscore))
+            except Exception:
+                pass
+
+    # 3) (μ+λ) 选择：父代 elite + 全部子代 → 排序 → 取 top
+    combined = parents + new_individuals
+    combined.sort(key=lambda x: -x[1])
+    new_population = combined[:len(population)]
+    best_sol, best_sc = new_population[0]
+    return new_population, best_sol, float(best_sc)
+
+
+# ──────────────────────────────────────────────────────────────────────
 # Tabu search (1-opt moves + 2-opt escape on stall)
 # ──────────────────────────────────────────────────────────────────────
 
@@ -601,13 +750,17 @@ _ADVICE_SCHEMA = {
             "type": "array", "items": {"type": "number", "minimum": 0, "maximum": 1},
             "minItems": _STRATEGY_EMBEDDING_DIM, "maxItems": _STRATEGY_EMBEDDING_DIM,
         },
-        # ★ v9 新增：门控网络权重 — LLM 直接训练禁忌搜索的神经网络权重
         "gate_w": {"type": "array", "items": {"type": "number"},
                    "minItems": 4, "maxItems": 4},
         "gate_b": {"type": "number"},
+        # ★ v12 新增：演化压力调控 — LLM 决定演化怎么跑
+        "pressure_level": {"type": "number", "minimum": -1, "maximum": 1},
+        "mutation_rate": {"type": "number", "minimum": 0, "maximum": 0.3},
+        "elite_ratio": {"type": "number", "minimum": 0.1, "maximum": 0.6},
     },
     "required": ["reasoning", "strategy", "focus_targets", "ruin_fraction",
-                 "grasp_alpha", "strategy_embedding", "gate_w", "gate_b"],
+                 "grasp_alpha", "strategy_embedding", "gate_w", "gate_b",
+                 "pressure_level", "mutation_rate", "elite_ratio"],
 }
 
 _REFLECT_INSTRUCTIONS = (
@@ -665,6 +818,33 @@ _REFLECT_INSTRUCTIONS = (
     "\n"
     "★ 你会收到 current_gate_w 和 current_gate_b（上一轮的门控权重）。\n"
     "  用它们作为起点做增量调整，不要每次从零开始。\n"
+    "\n"
+    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+    "★★ v12 新增：演化压力调控 pressure_level / mutation_rate / elite_ratio ★★\n"
+    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+    "优化器现在是**演化策略 (Evolutionary Strategy)**：在超立方体解空间上维护种群，\n"
+    "每轮做变异 mutation + 交叉 crossover + 精英选择。\n"
+    "你的 pressure 决定演化的'环境压力'，类比自然界：\n\n"
+    "  pressure_level ∈ [-1, +1]（高压→低压）：\n"
+    "    +1 高压 = 环境恶劣，必须大幅变异才能生存\n"
+    "       → mutation_rate 高 (0.12~0.20), elite_ratio 低 (0.15~0.25)\n"
+    "       → 适用于 destroy_rate < 0.85，诊断显示有大量残余未打击\n"
+    "       → 效果：种群多样性大，探索新 basin\n"
+    "     -1 低压 = 环境舒适，小修改就能活好\n"
+    "       → mutation_rate 低 (0.02~0.06), elite_ratio 高 (0.35~0.55)\n"
+    "       → 适用于 destroy_rate > 0.92，接近结构天花板\n"
+    "       → 效果：集中利用已有好解，精细化打磨\n"
+    "      0 常压 = 默认中间态\n"
+    "\n"
+    "  mutation_rate ∈ [0, 0.3]: 每个体翻多少分量（比例）\n"
+    "  elite_ratio  ∈ [0.1, 0.6]: 父代精英占比（(μ+λ) 选择压力）\n"
+    "\n"
+    "★ 诊断驱动的 pressure 更新规则：\n"
+    "  - destroy_rate < 0.85 且有 focus_targets → pressure_level > +0.3（加大探索）\n"
+    "  - destroy_rate > 0.92 且 delta 递减 → pressure_level < -0.3（集中利用）\n"
+    "  - 上轮没改进 (delta ≤ 0): pressure_level 至少 +0.2（打破停滞）\n"
+    "\n"
+    "  你可以同时输出显式 mutation_rate / elite_ratio 覆盖自动映射。\n"
     "只输出符合 JSON schema 的对象，额外字段一律不要。"
 )
 
@@ -704,8 +884,22 @@ class _FakeAdvisor:
             gate_w = [min(1.0, cur_w[0]+0.1), cur_w[1], cur_w[2], cur_w[3]]
             gate_b = cur_b - 0.1
 
+        # ★ v12: fake LLM 也调控演化压力 — 模拟真实 LLM 的 pressure 设置
+        if destroy_rate < 0.80:          # 弱场景 → 高压，大变异
+            pressure_level = 0.5
+            mutation_rate = 0.15
+            elite_ratio = 0.18
+        elif destroy_rate > 0.92:        # 强场景 → 低压，集中利用
+            pressure_level = -0.5
+            mutation_rate = 0.04
+            elite_ratio = 0.45
+        else:                            # 中间 → 常压
+            pressure_level = 0.0
+            mutation_rate = 0.08
+            elite_ratio = 0.28
+
         return {
-            "reasoning": f"fake advisor: destroy_rate={destroy_rate}, θ+gating tuned",
+            "reasoning": f"fake advisor: destroy_rate={destroy_rate}, θ+gating+pressure tuned",
             "strategy": "guided_ruin" if destroy_rate < 0.8 else "grasp_restart",
             "focus_targets": focus,
             "ruin_fraction": 0.08,
@@ -713,6 +907,9 @@ class _FakeAdvisor:
             "strategy_embedding": theta_out,
             "gate_w": gate_w,
             "gate_b": gate_b,
+            "pressure_level": pressure_level,
+            "mutation_rate": mutation_rate,
+            "elite_ratio": elite_ratio,
         }
 
 
@@ -980,25 +1177,24 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
 
         advice = None
         theta_before = list(theta["theta_raw"])
-        gating_before = gating.to_dict()        # ★ v9 记录门控前值
+        gating_before = gating.to_dict()
+        pressure_before = EvolverPressure(0.0, focus_targets=focus_cols_llm).to_dict()
         try:
             advice = client.complete(
                 "processor_reflection", _REFLECT_INSTRUCTIONS,
                 {"scene": scene_name, "diagnostics": diag, "history": rounds,
                  "previous_advice": prev_advice,
                  "current_theta": theta["theta_raw"],
-                 "current_gate_w": gating.w.tolist(),     # ★ v9 LLM 看到当前门控权重
+                 "current_gate_w": gating.w.tolist(),
                  "current_gate_b": gating.b},
                 _ADVICE_SCHEMA,
                 budget=max(10.0, min(30.0, remaining / 3)),
             )
-            # ★ v8: LLM 更新 θ
             llm_theta = advice.get("strategy_embedding")
             if llm_theta is not None:
                 new_theta_raw = _normalize_theta(llm_theta)
                 if new_theta_raw is not None:
                     theta = _theta_params(new_theta_raw)
-            # ★ v9: LLM 直接训练门控网络 — 这是最深度的耦合！
             llm_w = advice.get("gate_w")
             llm_b = advice.get("gate_b")
             if llm_w is not None:
@@ -1009,6 +1205,17 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
                 merged = list(set((focus_cols_llm or []) + [int(t) for t in llm_focus
                                                             if isinstance(t, (int, float))]))
                 if merged: focus_cols_llm = merged
+
+            # ★ v12: LLM 输出演化压力 → 演化循环
+            pressure_level = advice.get("pressure_level", 0.0)
+            mutation_rate = advice.get("mutation_rate")
+            elite_ratio = advice.get("elite_ratio")
+            pressure = EvolverPressure(
+                pressure_level=pressure_level,
+                mutation_rate=mutation_rate,
+                elite_ratio=elite_ratio,
+                focus_targets=focus_cols_llm,
+            )
         except Exception as exc:
             if prev_advice is not None:
                 advice = dict(prev_advice,
@@ -1017,24 +1224,46 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
                 advice = {"strategy": "grasp_restart", "focus_targets": [],
                           "ruin_fraction": 0.05, "grasp_alpha": 0.3,
                           "reasoning": f"LLM call failed ({exc}); default params"}
+            pressure = EvolverPressure(pressure_level=0.0, focus_targets=focus_cols_llm)
 
-        start = _apply_advice_round(best, P, v, rng, advice)
-        # ★ v9: 用当前门控 + θ + 剪枝
-        loc, loc_score = _tabu_search(start, P, v, deadline,
-                                       focus_rows=focus_rows_llm,
-                                       focus_cols=focus_cols_llm,
-                                       theta=theta, gating=gating)
+        # ★ v12: 先演化循环（LLM pressure 调控），得到更好的种群
+        if candidates:
+            current_pop = [c for c in candidates[-8:]]   # 最多 8 个最好的作起点
+            evol_deadline = min(deadline, time.perf_counter() + 0.5 * remaining)
+            try:
+                evolved_pop, evol_best, evol_score = _evolve_population(
+                    P, v, evol_deadline, current_pop, pressure, rng,
+                    refine=True, refine_tenure=theta.get("tabu_tenure", 12),
+                    max_time_frac=0.6)
+                candidates.extend([(sol, sc) for sol, sc in evolved_pop
+                                   if sol not in [c[0] for c in candidates]])
+                loc, loc_score = evol_best, evol_score
+            except Exception as exc:
+                # 演化失败 fallback 到单次 tabu
+                start = _apply_advice_round(best, P, v, rng, advice)
+                loc, loc_score = _tabu_search(start, P, v, deadline,
+                                               focus_rows=focus_rows_llm,
+                                               focus_cols=focus_cols_llm,
+                                               theta=theta, gating=gating)
+        else:
+            start = _apply_advice_round(best, P, v, rng, advice)
+            loc, loc_score = _tabu_search(start, P, v, deadline,
+                                           focus_rows=focus_rows_llm,
+                                           focus_cols=focus_cols_llm,
+                                           theta=theta, gating=gating)
         candidates = _add_candidate(candidates, loc, loc_score)
 
         gating_after = gating.to_dict()
-        entry = {"round": r, "phase": "B_LLM_reflection",
-                 "strategy": advice.get("strategy"),
+        pressure_after = pressure.to_dict()
+        entry = {"round": r, "phase": "B_LLM_evolve",
+                 "pressure_before": pressure_before,
+                 "pressure_after": pressure_after,
                  "score": round(loc_score, 2),
                  "delta_vs_best": round(loc_score - best_score, 2),
                  "theta_before": theta_before,
                  "theta_after": list(theta["theta_raw"]),
                  "theta_changed": list(theta["theta_raw"]) != theta_before,
-                 "gating_before": gating_before,        # ★ v9 审计链
+                 "gating_before": gating_before,
                  "gating_after": gating_after,
                  "gating_changed": (gating_before["w"] != gating_after["w"]
                                     or gating_before["b"] != gating_after["b"]),

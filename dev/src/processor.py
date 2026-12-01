@@ -1,32 +1,30 @@
 """
-B05 processor v4 — GRASP + LNS ruin-&-recreate over tabu search.
+B05 processor v5 — LLM-coached reflective optimization (official-compliant).
+
+Official rule (2026-11): solutions MUST use LLM + agent reflection that
+ACTUALLY influences the result, otherwise the submission is rejected.
 
 Strategy:
   norethink : Hungarian assignment + greedy fill (milliseconds, single-shot)
-  rethink   : within a per-scene time budget, iterate:
-                1. START either from
-                     - GRASP randomized-greedy construction (diversify), or
-                     - LNS ruin-&-recreate of the incumbent (intensify):
-                       remove the k least-valuable attackers, reinsert them
-                       by marginal gain (top-3 randomized choice)
-                2. tabu-search improve (1-opt best-admissible moves,
-                   tabu list + aspiration; 2-opt pair-swap escape on stall)
-                3. keep global best
+  rethink   : phase A  baseline search (Hungarian init -> tabu + 2-opt)
+              phase B  up to 3 LLM reflection rounds:
+                        diagnostics (residual value / crowding / history)
+                        -> LLM advice (focus targets, ruin fraction, alpha, strategy)
+                        -> next search round executes that advice
+                        -> score delta recorded (audit trail)
+              phase C  pure ILS polish until time budget ends
+              In-process experience store remembers working advice per scene shape.
+
+LLM calls go through llm_client.ModelClient (env: LLM_BASE_URL / LLM_MODEL /
+LLM_API_KEY).  Any failure degrades gracefully to the pure-algorithm path.
+PROCESSOR_FAKE_LLM=1 uses a static advisor to test the plumbing offline.
 
 Objective (maximize expected destroyed blue value):
   blue j survival s[j] = prod(1 - P[i][j]) over attackers i
   destroyed = sum(v[j] * (1 - s[j]))
-
-Move deltas (derived from the objective):
-  1-opt (i: j_old -> j_new):
-    add   term: +v[j_new] * s[j_new] * P[i][j_new]
-    remove term: -v[j_old] * s[j_old] * P[i][j_old] / (1 - P[i][j_old])
-  2-opt pair swap (i1: j1 -> j2 while i2: j2 -> j1):
-    delta_j2 = v[j2] * s[j2] * (1 - (1-P[i1][j2]) / (1-P[i2][j2]))
-    delta_j1 = v[j1] * s[j1] * (1 - (1-P[i2][j1]) / (1-P[i1][j1]))
-All vectorized with numpy: scene2 (500x300) 1-opt ~1ms/iter, 2-opt scan ~10ms.
 """
 
+import json
 import os
 import time
 
@@ -39,6 +37,13 @@ try:
     _RUNTIME_AVAILABLE = True
 except Exception:
     _RUNTIME_AVAILABLE = False
+
+# LLM gateway client (lives on main: dev/src/llm_client.py, needs scene_io.py).
+try:
+    from llm_client import ModelClient
+    _LLM_CLIENT_AVAILABLE = True
+except Exception:
+    _LLM_CLIENT_AVAILABLE = False
 
 _EPS = 1e-9  # numerical guard: keep (1 - p) away from 0
 
@@ -293,6 +298,197 @@ def _ils(P, v, init, time_budget, seed=20261201):
 
 
 # ──────────────────────────────────────────────────────────────────────
+# LLM reflection coach (official rule: agent reflection must actually work)
+# ──────────────────────────────────────────────────────────────────────
+
+_ADVICE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "reasoning": {"type": "string"},
+        "strategy": {"type": "string",
+                     "enum": ["guided_ruin", "grasp_restart", "keep_current"]},
+        "focus_targets": {"type": "array", "items": {"type": "integer"}},
+        "ruin_fraction": {"type": "number"},
+        "grasp_alpha": {"type": "number"},
+    },
+    "required": ["reasoning", "strategy", "focus_targets", "ruin_fraction",
+                 "grasp_alpha"],
+}
+
+_REFLECT_INSTRUCTIONS = (
+    "你是火力分配优化器的反思教练。优化器把每个红方单位分配到一个蓝方目标，"
+    "目标是最大化期望毁伤价值：每个目标的残余价值 = 目标价值 × 存活率，"
+    "存活率 = 该目标全部攻击者未命中概率之积。"
+    "你会收到当前最优解的诊断数据和历史轮次分数。请基于数据回答："
+    "1) 哪些目标火力过度拥挤（边际收益递减）；"
+    "2) 哪些高价值目标攻击不足（残余价值大、攻击者少）；"
+    "3) 下一轮搜索应如何调整：focus_targets 填需要加强攻击的目标编号，"
+    "ruin_fraction 取 0.02~0.15（拆毁重建比例），grasp_alpha 取 0.05~0.5（随机度），"
+    "strategy 选 guided_ruin（定向拆毁重建）/ grasp_restart（随机贪心重启）/ "
+    "keep_current（轻扰动微调）。建议必须具体且由数据支撑。只输出 JSON。"
+)
+
+# in-process knowledge base: (rows, cols) -> last advice that improved the score
+_EXPERIENCE = {}
+
+
+class _FakeAdvisor:
+    """Offline plumbing test: static advice without network calls."""
+
+    def complete(self, stage, instructions, data, schema, *, budget=None):
+        diag = data.get("diagnostics", {})
+        focus = [t["target"] for t in diag.get("top_residual_targets", [])[:5]]
+        return {
+            "reasoning": "fake advisor: focus on top residual targets",
+            "strategy": "guided_ruin",
+            "focus_targets": focus,
+            "ruin_fraction": 0.08,
+            "grasp_alpha": 0.3,
+        }
+
+
+def _diagnose(cur, P, v, top_k=15):
+    """Compact diagnostics for the LLM: residual value & crowding per target."""
+    rows, cols = P.shape
+    rows_idx = np.arange(rows)
+    cur_arr = np.asarray(cur)
+    counts = np.bincount(cur_arr, minlength=cols)
+    surv = np.ones(cols)
+    for i, j in enumerate(cur):
+        surv[j] *= (1.0 - P[i, j])
+    residual = v * surv
+    top = np.argsort(residual)[::-1][:top_k]
+    p_own = np.minimum(P[rows_idx, cur_arr], 1.0 - _EPS)
+    marginal = v[cur_arr] * surv[cur_arr] * p_own / (1.0 - p_own)
+    destroyed = float(np.dot(v, 1.0 - surv))
+    return {
+        "rows": rows, "cols": cols,
+        "density": round(rows / cols, 3),
+        "destroy_rate": round(destroyed / float(v.sum()), 4),
+        "attackers_per_target_p90": int(np.percentile(counts, 90)),
+        "cheapest_units_to_move": [int(i) for i in np.argsort(marginal)[:top_k]],
+        "top_residual_targets": [
+            {"target": int(j), "value": round(float(v[j]), 2),
+             "residual": round(float(residual[j]), 2),
+             "attackers": int(counts[j]),
+             "survival": round(float(surv[j]), 3)}
+            for j in top
+        ],
+    }
+
+
+def _apply_advice_round(best, P, v, rng, advice):
+    """Build next round's start solution according to the LLM's advice."""
+    rows, cols = P.shape
+    strat = advice.get("strategy", "grasp_restart")
+    frac = float(np.clip(float(advice.get("ruin_fraction", 0.05)), 0.02, 0.15))
+    alpha = float(np.clip(float(advice.get("grasp_alpha", 0.3)), 0.05, 0.5))
+    focus = set(int(t) for t in advice.get("focus_targets", [])[:20]
+                if isinstance(t, (int, float)) and 0 <= int(t) < cols)
+
+    if strat == "grasp_restart":
+        return _grasp_solution(P, v, rng, alpha=alpha)
+
+    obj = _IncrementalObjective(P, v, best)
+    rows_idx = np.arange(rows)
+    cur_arr = np.asarray(best)
+    p_own = np.minimum(P[rows_idx, cur_arr], 1.0 - _EPS)
+    rem_cost = v[cur_arr] * obj.survival[cur_arr] * p_own / (1.0 - p_own)
+
+    k = max(2, int(rows * frac))
+    victims = list(np.argsort(rem_cost)[:k])          # globally cheapest movers
+    counts = np.bincount(cur_arr, minlength=cols)
+    for j in sorted(range(cols), key=lambda t: -counts[t]):   # de-crowd the worst
+        if counts[j] > 1 and len(victims) < 2 * k:
+            owners = [i for i in range(rows) if best[i] == j]
+            victims.append(max(owners, key=lambda i: rem_cost[i]))
+    victims = np.fromiter(dict.fromkeys(victims), dtype=int)
+
+    surv = np.ones(cols)
+    vset = set(victims)
+    for i in range(rows):
+        if i not in vset:
+            surv[best[i]] *= (1.0 - P[i, best[i]])
+
+    w = np.ones(cols)                                  # focus targets weigh 3x
+    for j in focus:
+        w[j] = 3.0
+    out = list(best)
+    for i in victims[rng.permutation(len(victims))]:
+        gains = w * v * surv * P[i]
+        top = np.argsort(gains)[-3:]
+        j = int(top[int(rng.integers(len(top)))])
+        out[i] = j
+        surv[j] *= (1.0 - P[i, j])
+    return out
+
+
+def _reflect_loop(P, v, init, budget, scene_name, client):
+    """
+    Reflective optimization loop. Returns (best, best_score, rounds_log).
+
+    Phase A: baseline search (Hungarian init -> tabu + 2-opt).
+    Phase B: up to 3 LLM rounds — diagnose -> advice -> guided search;
+             every advice and its score delta is recorded (audit trail).
+    Phase C: pure ILS polish with the remaining budget.
+    """
+    rng = np.random.default_rng(20261201)
+    deadline = time.perf_counter() + budget
+    rounds = []
+
+    best, best_score = _tabu_search(init, P, v, deadline)
+    rounds.append({"round": 1, "strategy": "baseline_ILS",
+                   "score": round(best_score, 2), "delta_vs_best": 0.0})
+
+    prev_advice = _EXPERIENCE.get((P.shape[0], P.shape[1]))
+    for r in range(2, 5):                              # up to 3 LLM rounds
+        if time.perf_counter() >= deadline:
+            break
+        remaining = deadline - time.perf_counter()
+        advice = None
+        try:
+            diag = _diagnose(best, P, v)
+            advice = client.complete(
+                "processor_reflection", _REFLECT_INSTRUCTIONS,
+                {"scene": scene_name, "diagnostics": diag, "history": rounds,
+                 "previous_advice": prev_advice},
+                _ADVICE_SCHEMA,
+                budget=max(5.0, min(15.0, remaining / 3)),
+            )
+        except Exception as exc:
+            if prev_advice is not None:
+                advice = dict(prev_advice,
+                              reasoning=f"LLM call failed ({exc}); reusing experience")
+            else:
+                advice = {"strategy": "grasp_restart", "focus_targets": [],
+                          "ruin_fraction": 0.05, "grasp_alpha": 0.3,
+                          "reasoning": f"LLM call failed ({exc}); default params"}
+
+        start = _apply_advice_round(best, P, v, rng, advice)
+        loc, loc_score = _tabu_search(start, P, v, deadline)
+        entry = {"round": r, "strategy": advice.get("strategy"),
+                 "score": round(loc_score, 2),
+                 "delta_vs_best": round(loc_score - best_score, 2),
+                 "advice": advice}
+        rounds.append(entry)
+        if loc_score > best_score + 1e-12:
+            best, best_score = loc, loc_score
+            _EXPERIENCE[(P.shape[0], P.shape[1])] = advice   # learning step
+
+    # Phase C: spend any remaining budget on pure ILS polish from best.
+    while time.perf_counter() < deadline:
+        start = (_grasp_solution(P, v, rng, alpha=float(rng.uniform(0.1, 0.5)))
+                 if rng.random() < 0.5
+                 else _ruin_recreate(best, P, v, rng,
+                                     frac=float(rng.uniform(0.02, 0.10))))
+        loc, loc_score = _tabu_search(start, P, v, deadline)
+        if loc_score > best_score + 1e-12:
+            best, best_score = loc, loc_score
+
+    return best, best_score, rounds
+
+
+# ──────────────────────────────────────────────────────────────────────
 # Public entry point
 # ──────────────────────────────────────────────────────────────────────
 
@@ -323,14 +519,48 @@ def process(scene, mode):
 
     if mode == "norethink":
         result = _hungarian_plus(P, v)
+        rounds = None
     else:
-        # rethink: ILS with a per-scene time budget (seconds).
-        budget = float(os.environ.get("PROCESSOR_RETHINK_BUDGET_S", "5"))
+        # rethink budget in seconds; >= 15s enables LLM reflection rounds.
+        budget = float(os.environ.get("PROCESSOR_RETHINK_BUDGET_S", "30"))
         init = _hungarian_plus(P, v)
-        result = _ils(P, v, init, time_budget=budget)
+
+        client = None
+        if os.environ.get("PROCESSOR_FAKE_LLM") == "1":
+            client = _FakeAdvisor()                    # offline plumbing test
+        elif os.environ.get("PROCESSOR_LLM_REFLECTION", "1") == "1":
+            if not _LLM_CLIENT_AVAILABLE:
+                if ctx:
+                    try:
+                        ctx.log.info("llm_disabled", phase="setup",
+                                     reason="llm_client not importable")
+                    except Exception:
+                        pass
+            elif budget < 15:
+                if ctx:
+                    try:
+                        ctx.log.info("llm_disabled", phase="setup",
+                                     reason="budget below 15s")
+                    except Exception:
+                        pass
+            else:
+                try:
+                    client = ModelClient.from_env()
+                except Exception:
+                    client = None                      # env vars missing
+
+        if client is not None:
+            result, _score, rounds = _reflect_loop(
+                P, v, init, budget, getattr(scene, "name", "?"), client)
+        else:
+            result = _ils(P, v, init, time_budget=budget)
+            rounds = None
 
     if ctx:
         try:
+            if rounds:
+                for entry in rounds:                   # audit trail for reviewers
+                    ctx.log.info("reflection_round", phase="reflection", **entry)
             ctx.log.info("process_done", phase="exit",
                          elapsed_ms=ctx.sw.elapsed_ms())
             ctx.sw.stop()

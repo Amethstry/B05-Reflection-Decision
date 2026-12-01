@@ -758,7 +758,7 @@ def _reflect_loop(P, v, init, budget, scene_name, client):
                  "previous_advice": prev_advice,
                  "current_theta": theta["theta_raw"]},      # ← LLM sees current θ!
                 _ADVICE_SCHEMA,
-                budget=max(5.0, min(15.0, remaining / 3)),
+                budget=max(10.0, min(30.0, remaining / 3)),  # 至少 10s——qwen-plus 的 CoT 不能省
             )
             # ★ KEY: LLM can UPDATE θ via strategy_embedding field.
             llm_theta = advice.get("strategy_embedding")

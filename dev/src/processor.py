@@ -1342,9 +1342,82 @@ def _grasp_solution(P, v, rng, alpha=0.3):
     return result
 
 
+def _target_ruin_recreate(cur, P, v, rng, frac=0.08):
+    """Target-level LNS prototype: remove all attackers of a few high-residual
+    targets, then reinsert the freed rows with a regret-2 heuristic.
+
+    It is intentionally behind PROCESSOR_TARGET_LNS=1 so the existing
+    v1.1 behavior stays the default until A/B proves an improvement.
+    """
+    rows, cols = P.shape
+    obj = _IncrementalObjective(P, v, cur)
+    residual = v * obj.survival
+
+    owners = [[] for _ in range(cols)]
+    for i, j in enumerate(cur):
+        owners[j].append(i)
+    counts = np.bincount(np.asarray(cur), minlength=cols).astype(np.float64)
+
+    # Prefer high-value, over-covered targets: many attackers and low survival
+    # means the current allocation is crowded there, so freeing those rows can
+    # help under-covered targets.  A little noise keeps restarts diverse.
+    crowding = v * counts * (1.0 - obj.survival)
+    noise = rng.uniform(0.0, max(1e-9, float(crowding.max()) * 0.05), cols)
+    order = np.argsort(-(crowding + noise))
+    target_count = max(2, int(round(cols * frac)))
+    row_cap = max(2, int(rows * 0.25))
+    targets = []
+    victim_count = 0
+    for j in order:
+        if len(targets) >= target_count:
+            break
+        if not owners[j]:
+            continue
+        if targets and victim_count + len(owners[j]) > row_cap:
+            break
+        targets.append(int(j))
+        victim_count += len(owners[j])
+    if not targets:
+        return list(cur)
+
+    victims = [i for j in targets for i in owners[j]]
+    victim_set = set(victims)
+    surv = np.ones(cols, dtype=np.float64)
+    for i in range(rows):
+        if i not in victim_set:
+            surv[cur[i]] *= (1.0 - P[i, cur[i]])
+
+    out = list(cur)
+    pending = list(victims)
+    while pending:
+        best_i = None
+        best_regret = -np.inf
+        best_gain = -np.inf
+        best_target = None
+        for i in pending:
+            gains = v * surv * P[i]
+            top = np.argsort(gains)[-3:][::-1]
+            first = float(gains[top[0]])
+            second = float(gains[top[1]]) if len(top) > 1 else 0.0
+            regret = first - second
+            if regret > best_regret:
+                best_i, best_regret, best_gain = i, regret, first
+                best_target = int(top[0])
+        pending.remove(best_i)
+        out[best_i] = best_target
+        surv[best_target] *= (1.0 - P[best_i, best_target])
+    return out
+
+
 def _ruin_recreate(cur, P, v, rng, frac=0.05):
     """Remove the frac*rows least-valuable attackers, reinsert greedily
     (randomized top-3 marginal gain). Smarter than uniform perturbation."""
+    try:
+        target_lns_prob = float(os.environ.get("PROCESSOR_TARGET_LNS", "0"))
+    except ValueError:
+        target_lns_prob = 0.0
+    if target_lns_prob > 0.0 and rng.random() < target_lns_prob:
+        return _target_ruin_recreate(cur, P, v, rng, frac=frac)
     rows, cols = P.shape
     obj = _IncrementalObjective(P, v, cur)
     rows_idx = np.arange(rows)

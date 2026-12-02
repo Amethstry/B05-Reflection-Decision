@@ -1362,10 +1362,10 @@ def _ils(P, v, init, time_budget, seed=20261201):
 _ADVICE_SCHEMA = {
     "type": "object",
     "properties": {
-        "reasoning": {"type": "string"},
+        "reasoning": {"type": "string", "maxLength": 160},
         "strategy": {"type": "string",
                      "enum": ["guided_ruin", "grasp_restart", "keep_current"]},
-        "focus_targets": {"type": "array", "items": {"type": "integer"}},
+        "focus_targets": {"type": "array", "items": {"type": "integer"}, "maxItems": 5},
         "ruin_fraction": {"type": "number"},
         "grasp_alpha": {"type": "number"},
         "strategy_embedding": {
@@ -1468,6 +1468,7 @@ _REFLECT_INSTRUCTIONS = (
     "\n"
     "  你可以同时输出显式 mutation_rate / elite_ratio 覆盖自动映射。\n"
     "只输出符合 JSON schema 的对象，额外字段一律不要。"
+    "reasoning 不超过 120 个汉字，不要复述诊断数据；只返回一个完整 JSON 对象，不要 Markdown 代码块。"
 )
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1955,7 +1956,12 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     # ── Phase B: up to 3 LLM rounds — each can UPDATE θ AND gating w/b ───
     prev_advice = exp.get("advice") if exp and isinstance(exp, dict) else None
     other_start_idx = 1  # 下一个要扫的起点 index (Hungarian 已经是 0)
-    for r in range(2, 5):
+    try:
+        max_rounds = int(os.environ.get("PROCESSOR_MAX_REFLECTION_ROUNDS", "3"))
+    except ValueError:
+        max_rounds = 3
+    max_rounds = max(1, min(3, max_rounds))
+    for r in range(2, 2 + max_rounds):
         if time.perf_counter() >= deadline:
             break
         remaining = deadline - time.perf_counter()

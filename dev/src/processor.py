@@ -1507,6 +1507,90 @@ def _focused_ruin_recreate(cur, P, v, rng, frac=0.10, focus_cols=None):
     return out
 
 
+# ★ v24 深化: surrogate gradient + LLM attack hints
+def _compute_surrogate_gradient(cur, P, v):
+    """
+    v24 核心创新: 毁伤函数的 surrogate gradient
+
+    WTA 毁伤: f = Σ v[j]*(1 - ∏_{i:x_i=j} (1-P[i,j]))
+    换目标的边际代价:
+      grad[i][j_new] = v[j_new]*s[j_new]*P[i,j_new]/(1-P[i,j_new])  (新 target 的 marginal gain)
+                       - v[j_old]*s[j_old]*P[i,j_old]/(1-P[i,j_old])  (旧 target 的 marginal cost)
+    返回 grad[i][j] = 如果单位 i 换去 j 的净增益 (正=值得, 负=亏)
+    """
+    rows, cols = P.shape
+    cur_arr = np.asarray(cur)
+    obj = _IncrementalObjective(P, v, cur)
+
+    p_old = np.minimum(P[np.arange(rows), cur_arr], 1.0 - _EPS)
+    old_cost = v[cur_arr] * obj.survival[cur_arr] * p_old / (1.0 - p_old)
+
+    p_new = np.minimum(P, 1.0 - _EPS)
+    new_gain = v * obj.survival * p_new / (1.0 - p_new)
+
+    grad = new_gain - old_cost[:, np.newaxis]
+    grad[np.arange(rows), cur_arr] = -np.inf
+    return grad
+
+
+def _llm_guided_restart(best, P, v, rng, llm_focus, llm_frac, grad_top_hint=None):
+    """
+    v24 Coupling A+D: LLM attack hints + surrogate gradient
+
+    比 _focused_ruin_recreate 更深:
+    1. LLM 给 focus_cols (打谁)
+    2. grad_top_hint 给每个 focus_col 的 top 行 (谁来打)
+    3. 贪心重建时优先考虑 grad > 0 的 (i,j) 边
+    """
+    rows, cols = P.shape
+    cur_arr = np.asarray(best)
+    obj = _IncrementalObjective(P, v, best)
+    rows_idx = np.arange(rows)
+
+    victims = set()
+    focus_set = set(int(c) for c in llm_focus if 0 <= int(c) < cols)
+
+    if focus_set:
+        for i in range(rows):
+            if cur_arr[i] in focus_set:
+                victims.add(i)
+
+    p_own = np.minimum(P[rows_idx, cur_arr], 1.0 - _EPS)
+    rem_cost = v[cur_arr] * obj.survival[cur_arr] * p_own / (1.0 - p_own)
+    k = max(2, int(rows * llm_frac))
+    cheap = np.argsort(rem_cost)[:k]
+    for i in cheap:
+        victims.add(int(i))
+
+    victims = np.fromiter(victims, dtype=int)
+    if len(victims) == 0:
+        victims = np.array([int(cheap[0])])
+
+    surv = np.ones(cols, dtype=np.float64)
+    victim_set = set(int(i) for i in victims)
+    for i in range(rows):
+        if i not in victim_set:
+            surv[cur_arr[i]] *= (1.0 - P[i, cur_arr[i]])
+
+    out = list(best)
+    for i in victims[rng.permutation(len(victims))]:
+        gains = v * surv * P[i] / np.maximum(1 - P[i], _EPS)
+
+        if grad_top_hint is not None and focus_set:
+            bonus_mask = np.zeros(cols)
+            for tgt, top_rows in grad_top_hint.items():
+                if tgt in focus_set and i in top_rows:
+                    bonus_mask[tgt] = 5.0
+            gains = gains * (1.0 + bonus_mask)
+
+        top_n = min(5, cols)
+        top = np.argsort(gains)[-top_n:]
+        j = int(top[int(rng.integers(len(top)))])
+        out[i] = j
+        surv[j] *= (1.0 - P[i, j])
+    return out
+
+
 def _ils(P, v, init, time_budget, seed=20261201):
     rng = np.random.default_rng(seed)
     deadline = time.perf_counter() + time_budget
@@ -2285,12 +2369,31 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
             start = _grasp_solution(P, v, rng,
                                     alpha=float(advice.get("grasp_alpha", 0.3)))
         else:
-            # guided_ruin + LLM 定向 focus targets
+            # ★ v24 Coupling A+D: LLM focus + surrogate gradient hints
             focus_set = set(int(t) for t in llm_focus
                             if isinstance(t, (int, float)) and 0 <= int(t) < P.shape[1])
             frac = float(np.clip(llm_frac, 0.05, 0.25))
-            start = _focused_ruin_recreate(best, P, v, rng,
-                                            frac=frac, focus_cols=focus_set)
+
+            # ★ v24: 算 surrogate gradient → 给每个 focus_col 的 top 攻击行
+            grad_top_hint = None
+            try:
+                grad = _compute_surrogate_gradient(best, P, v)
+                grad_top_hint = {}
+                for tgt in focus_set:
+                    # 哪些行换去 tgt 的净增益最高? (top 5 行)
+                    col_grad = grad[:, tgt]
+                    valid = col_grad[np.isfinite(col_grad)]
+                    if len(valid) > 0:
+                        top_rows = np.argsort(-np.nan_to_num(valid))[:5]
+                        # top_rows 是在 valid 里的 index, 需要映射回原始行号
+                        finite_mask = np.isfinite(col_grad)
+                        all_rows = np.arange(P.shape[0])[finite_mask]
+                        grad_top_hint[tgt] = all_rows[top_rows].tolist()
+            except Exception:
+                pass  # fallback: 不用 grad hints
+
+            start = _llm_guided_restart(best, P, v, rng, focus_set, frac,
+                                        grad_top_hint=grad_top_hint)
 
         restart_dl = min(deadline, time.perf_counter() + max(1.5, remaining * 0.6))
         loc, loc_score = _tabu_search(start, P, v, restart_dl,

@@ -1023,17 +1023,21 @@ def _gray_permutation(n, phase=0, reverse=False):
 
 def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=500000,
                  focus_rows=None, focus_cols=None, focus_rate=0.8,
-                 theta=None, gating=None):
+                 theta=None, gating=None, mobius_action=None):
     """
     Best-admissible-move tabu search. Returns (best_result, best_score).
 
-    v9 gating (TabuGating): if supplied, every move delta is gated by
-      delta_gated = delta × G[i][j]
-    where G is a sigmoid gate over 4 features (P, residual, current_target,
-    tabu_norm).  This is the core coupling — the search's neighborhood
-    evaluation is filtered by a small neural net trained by LLM reflection.
-    LLM outputs w + b every reflection round → updates this gating network.
+    v25.3 双映射 —— mobius_action: LLM 直接输出莫比乌斯环拓扑指令:
+      {"directive": "bisect_open",  # sweep_front / sweep_back / bisect_open / orbit_shift / null
+       "phase_offset": 0,           # 相位偏移
+       "bisect_depth": 1,           # 剪开深度 1-3
+       "subring_focus": [...]}      # 锁定子环精修
+    
+    如果有 mobius_action, 主循环每 _mobius_every 步强制执行一次 LLM 指令.
+    这让 LLM 的每个思考 = 莫比乌斯环上的一个拓扑决策, 双向绑定!
     """
+    # v25.3 双映射 — 把 mobius_action 提升到局部作用域 (内部闭包用 nonlocal)
+    _mobius_action = mobius_action  # 只在主循环里被消费一次就清空 (单次消费)
     # θ override
     if theta is not None:
         tenure = theta.get("tabu_tenure", tenure)
@@ -1282,6 +1286,78 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             # 根因: tabu 到 basin 边缘后, 任何随机扰动 + 子环 tabu 最终爬回.
             # v20 实证只在 "刚初始化 → bisect" 时有效 (+0.09%).
             # 要加回: 移到 Phase A _diversified_inits 作为额外起点 (init[5])
+            
+            # ★ v25.3 双映射 — LLM 直接输出拓扑指令, 强制执行!
+            # 这让 LLM 的思考 = 莫比乌斯环上的一个拓扑决策
+            if _mobius_action is not None:
+                directive = _mobius_action.get("directive", "null")
+                _phase_off = int(_mobius_action.get("phase_offset", 0))
+                _bisect_d = int(_mobius_action.get("bisect_depth", 1))
+                _mobius_action = None  # 单次消费 (每 tabu 只吃一次)
+                
+                moebius_n += 1
+                scan_moves = 0
+                scan_best_before = best_score
+                
+                # 根据 LLM 指令直接选择扫描方式
+                if directive in ("sweep_front", "bisect_open", "focus_gate"):
+                    # 正面 1-opt Gray 序扫描 (LLM 指定从哪个相位切入)
+                    phase = (moebius_n * max(1, rows // 7) + _phase_off) % max(1, rows)
+                    gray_rows = _gray_permutation(rows, phase=phase, reverse=False)
+                    scan_moves = _sweep(gray_rows)
+                    
+                    # ★ LLM 说 "剪开!" — 强制二分剪开 (不用等 scan_moves==0)
+                    if directive == "bisect_open" and scan_moves == 0 and cut_budget > 0:
+                        cut_budget -= 1
+                        cut_streak = 0
+                        # 中线剪开 → 2×相套子环 (深度由 bisect_depth 决定)
+                        rings = [list(gray_rows)]
+                        for _depth in range(_bisect_d):
+                            next_rings, any_moves = [], 0
+                            for ring in rings:
+                                r_n = len(ring)
+                                if r_n < 8: continue
+                                half = r_n // 2
+                                any_moves += _sweep(ring[:half])
+                                any_moves += _sweep(ring[half:])
+                                next_rings.extend([ring[:half], ring[half:]])
+                            if any_moves > 0: break
+                            rings = next_rings
+                        scan_moves += any_moves
+                    
+                    # ★ LLM 锁定子环精修
+                    if directive == "focus_gate":
+                        subring_targets = set(int(t) for t in 
+                            _mobius_action.get("subring_focus", []) 
+                            if 0 <= int(t) < rows)
+                        if subring_targets:
+                            scan_moves += _sweep(list(subring_targets))
+
+                elif directive == "sweep_back":
+                    # 反面 greedy 一行精修
+                    phase = (moebius_n * max(1, rows // 7) + _phase_off) % max(1, rows)
+                    gray_rows = _gray_permutation(rows, phase=phase, reverse=False)
+                    for _ in range(3):
+                        any_chg = False
+                        for gi in gray_rows:
+                            gi = int(gi); j = cur[gi]
+                            j_new = int(np.argmax(v * obj.survival * P[gi]))
+                            if j_new != j and P[gi, j_new] > _EPS:
+                                obj.apply(gi, j, j_new); cur[gi] = j_new; scan_moves += 1
+                                j_old_arr[gi] = j_new; any_chg = True
+                        if not any_chg: break
+
+                elif directive == "orbit_shift":
+                    # 换相位切入 — 强制跳过 10 行再开始扫描
+                    phase = (moebius_n * max(1, rows // 7) + _phase_off + rows // 3) % max(1, rows)
+                    gray_rows = _gray_permutation(rows, phase=phase, reverse=False)
+                    scan_moves = _sweep(gray_rows)
+                
+                stall = 0
+                orbit_delta = best_score - scan_best_before
+                orbit_no_gain = 0 if orbit_delta > 1e-9 else orbit_no_gain + 1
+                continue  # ★ 跳过后面的 stall 触发扫描
+
             # ★ v17.1 Moebius Hypercube — 真 BRGC 序 + 相位滚动 + 翻面交替
             # 触发时机: stall == stall_limit/2 (比爆了的 2-opt escape 更主动)
             # 修复 4 个 v17 缺陷:
@@ -1700,6 +1776,19 @@ _ADVICE_SCHEMA = {
         "extra_seconds": {"type": "number", "minimum": 0, "maximum": 5},
         "restart_focus": {"type": "array", "items": {"type": "integer"}, "maxItems": 10},  # ② 跳跃方向
         "restart_ruin_frac": {"type": "number", "minimum": 0.05, "maximum": 0.25},
+        # ★ v25.3 双映射 — LLM 直接输出莫比乌斯环拓扑指令
+        "mobius_action": {
+            "type": "object",
+            "properties": {
+                "directive": {"type": "string",
+                              "enum": ["sweep_front", "sweep_back", "bisect_open",
+                                       "orbit_shift", "focus_gate", "null"]},
+                "phase_offset": {"type": "integer", "minimum": -200, "maximum": 200},
+                "bisect_depth": {"type": "integer", "minimum": 1, "maximum": 3},
+                "subring_focus": {"type": "array", "items": {"type": "integer"}, "maxItems": 20},
+            },
+            "required": ["directive"],
+        },
     },
     "required": ["reasoning", "strategy", "focus_targets", "ruin_fraction",
                  "grasp_alpha", "strategy_embedding", "gate_w", "gate_b",
@@ -1808,7 +1897,39 @@ _REFLECT_INSTRUCTIONS = (
     "③ 重启决策 (strategy):\n"
     "   strategy='guided_ruin' → 用 restart_focus 做定向 ruin-recreate (推荐)\n"
     "   strategy='grasp_restart' → 全新 GRASP 起点\n"
-    "   strategy='keep_current' → 不重启, 当前解已经够好\n"
+    "   strategy='keep_current' → 不重启, 当前解已经够好\n\n"
+    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+    "★★ v25.3 双映射：你的思考 = 莫比乌斯环上的拓扑决策 ★★\n"
+    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
+    "优化器内部的禁忌搜索跑在**莫比乌斯超环**上 —— 一个单侧的拓扑空间:\n"
+    "  - 环上每个点 = 一个行子集（BRGC Gray 序）\n"
+    "  - 绕整圈回到同一行但视角翻面（单侧性!）\n"
+    "  - 二分剪开 → 2×相套子环 → 分形搜索\n"
+    "  - 拓扑状态: moebius_loops(翻面次数), orbit_no_gain(绕圈无增),\n"
+    "              cut_budget(剩余剪开次数 0-2)\n\n"
+    "★ 你可以直接输出 mobius_action 字段来**强制控制拓扑操作**:\n\n"
+    "  directive 含义 (直接对应 tabu 内部扫描):\n"
+    "  ┌───────────────┬──────────────────────────────────────────────┐\n"
+    "  │ sweep_front   │ 正面 1-opt Gray 序扫描 (绕一圈)              │\n"
+    "  │ sweep_back    │ 反面 greedy 一行精修 (翻面扫描)               │\n"
+    "  │ bisect_open   │ 二分剪开莫比乌斯带 → 2×相套子环独立优化        │\n"
+    "  │ orbit_shift   │ 换相位切入 — 跳 1/3 环再开始扫描              │\n"
+    "  │ focus_gate    │ 锁定 subring_focus 里的行做子环精修            │\n"
+    "  │ null          │ 不干涉拓扑, 让 tabu 自己触发                  │\n"
+    "  └───────────────┴──────────────────────────────────────────────┘\n\n"
+    "★ 拓扑诊断驱动的 directive 选择规则:\n"
+    "  - orbit_no_gain ≥ 2 + cut_budget > 0 → bisect_open, depth=1~2\n"
+    "    (绕多圈无增益 + 还有剪开预算 → 强制剪开!)\n"
+    "  - orbit_no_gain ≥ 2 + cut_budget = 0 → sweep_back + orbit_shift\n"
+    "    (预算用光了 → 换相位 + 翻面重扫)\n"
+    "  - orbit_no_gain < 2 + destroy_rate 低 → focus_gate + subring_focus\n"
+    "    (还有剪开预算 → 锁定 underserved targets 做精修)\n"
+    "  - 其他情况 → null (让 tabu 自己在 stall=midpoint 时触发)\n\n"
+    "phase_offset: 切入相位偏移 (-rows/2 ~ +rows/2)\n"
+    "bisect_depth: 剪开深度 1~3 (每次剪开会再分 2^depth 个相套子环)\n"
+    "subring_focus: 行索引数组 (focus_gate 时用)\n\n"
+    "★ 这是**双映射绑定**: 你输出的每个 directive 直接执行成莫比乌斯环上的\n"
+    "一次拓扑操作! tabu 跑完后 orbit_no_gain/cut_budget 会更新, 下一轮给你看.\n"
 )
 
 # ──────────────────────────────────────────────────────────────────────
@@ -2696,10 +2817,16 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                                         grad_top_hint=grad_top_hint)
             start_tag = "llm_guided"
 
-        # ── tabu polish (0.8s) — ★ v25: 拿 mobius_meta 喂给 LLM! ──
+        # ── tabu polish (0.8s) — ★ v25.3 双映射: 把 LLM mobius_action 直接传给 tabu! ──
         sub_dl = min(deadline, time.perf_counter() + 0.8)
+        # ★ 双映射: LLM 的 mobius_action → tabu 内部强制执行拓扑操作
+        _llm_mobius = advice.get("mobius_action") if advice else None
+        # 如果 LLM 显式说 null → 等于不传 (让 tabu 自己触发)
+        if _llm_mobius and _llm_mobius.get("directive") == "null":
+            _llm_mobius = None
         loc, loc_score, mobius_meta = _tabu_search(start, P, v, sub_dl,
-                                                    theta=None, gating=None)
+                                                    theta=None, gating=None,
+                                                    mobius_action=_llm_mobius)
         candidates = _add_candidate(candidates, loc, loc_score)
 
         # ── ALNS weight update (only for ALNS starts) ──

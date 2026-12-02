@@ -75,8 +75,8 @@ P2 仅差 2.647（0.005%），耗时下降约 31.9%。
 ## 4. 代码与包
 
 - 提交：`046f9ef perf: strengthen norethink baseline and use a faster score profile`
-- 代码包：`tmp/integration_processor_20261202_1027/submission/B05_代码_20261202_v2.zip`
-- SHA-256：`22dca49d279cae93e072152cf90fcbd42d12386f87c46c9fa8d8db4bf38c1982`
+- 代码包：`tmp/integration_processor_20261202_1027/submission_team/知行智策队_代码_v1.0.zip`
+- SHA-256：`47c8b1cbc5a1170e8fff35e7a6d166ba8fa74f25829cc351e157f3c5b8cae0e7`
 - `check_code`：0 个问题
 
 ## 5. 真实 Qwen 验证
@@ -106,5 +106,7 @@ P2 仅差 2.647（0.005%），耗时下降约 31.9%。
 如果要在真实 Qwen 上重新出具 10 场景 ×2 轮的全量记录，需要 20 次请求；当前未执行。
 
 ## 6. 结论
+
+另加了一层兜底：`rethink` 结果若不优于 `norethink` 基线，直接返回基线，保证 P2≥P1，避免模型波动导致效果分为负；代价是每例多约 0.5 秒。
 
 这轮优化主要赚在“速度分 + 基线惩罚”：P1 大幅提高，P2 基本不变，耗时约降低三分之一。相对原全量验收，预计效果分 +约 1 分，速度排名明显改善。最终提交 profile 锁定为 **20 秒 / 2 轮**。

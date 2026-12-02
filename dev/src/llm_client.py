@@ -21,6 +21,7 @@ MAX_RESPONSE_BYTES = 1_048_576
 DEFAULT_MAX_OUTPUT_TOKENS = 512
 LAST_USAGE: dict[str, int] = {}
 LAST_FINISH_REASON: str | None = None
+LAST_RAW_CONTENT = ""
 
 
 class ModelError(RuntimeError):
@@ -58,6 +59,57 @@ class RejectRedirects(HTTPRedirectHandler):
 
 def parse_json(payload):
     return json.loads(payload, parse_constant=reject_json_constant, object_pairs_hook=unique_object)
+
+
+def extract_json_object(content: str) -> dict:
+    """Parse a JSON object even when the model wraps it in prose or a code fence."""
+    text = content.strip()
+    fence = chr(96) * 3
+    if text.startswith(fence):
+        text = text[len(fence):]
+        if text.lower().startswith("json"):
+            text = text[4:]
+        text = text.lstrip("\r\n")
+        if text.rstrip().endswith(fence):
+            text = text.rstrip()[:-len(fence)]
+        text = text.strip()
+
+    candidates = [text]
+    for start, char in enumerate(text):
+        if char != "{":
+            continue
+        depth = 0
+        in_string = False
+        escaped = False
+        for index in range(start, len(text)):
+            current = text[index]
+            if in_string:
+                if escaped:
+                    escaped = False
+                elif current == "\\":
+                    escaped = True
+                elif current == '"':
+                    in_string = False
+            elif current == '"':
+                in_string = True
+            elif current == "{":
+                depth += 1
+            elif current == "}":
+                depth -= 1
+                if depth == 0:
+                    candidates.append(text[start:index + 1])
+                    break
+        if len(candidates) > 20:
+            break
+
+    for candidate in candidates:
+        try:
+            value = parse_json(candidate)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(value, dict):
+            return value
+    raise ModelError("The model message is not a JSON object.")
 
 
 @dataclass(frozen=True)
@@ -105,7 +157,7 @@ class ModelClient:
         *, budget: float | None = None,
     ) -> dict:
         """Send one request and decode the assistant's JSON object."""
-        global LAST_FINISH_REASON
+        global LAST_FINISH_REASON, LAST_RAW_CONTENT
         try:
             max_tokens = int(os.environ.get("LLM_MAX_OUTPUT_TOKENS", str(DEFAULT_MAX_OUTPUT_TOKENS)))
         except ValueError:
@@ -184,14 +236,6 @@ class ModelClient:
         if not isinstance(content, str) or not content.strip():
             raise ModelError("Model gateway returned empty message content.")
 
-        lines = content.strip().splitlines()
-        fence = chr(96) * 3
-        if lines[0].strip().lower() in (fence, f"{fence}json") and lines[-1].strip() == fence:
-            lines = lines[1:-1]
-        try:
-            result = parse_json("\n".join(lines))
-        except (ValueError, RecursionError):
-            raise ModelError("The model message is not a JSON object.") from None
-        if not isinstance(result, dict):
-            raise ModelError("The model message is not a JSON object.")
-        return result
+        global LAST_RAW_CONTENT
+        LAST_RAW_CONTENT = content[:4000]
+        return extract_json_object(content)

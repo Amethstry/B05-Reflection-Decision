@@ -2310,6 +2310,148 @@ class _FailureMemory:
         return "\n".join(lines)
 
 
+# ──────────────────────────────────────────────────────────────────────
+# ★ v25 ALNS destroy operator pool (Adaptive Large Neighborhood Search)
+# ──────────────────────────────────────────────────────────────────────
+# 参考: Ropke & Pisinger 2006 ALNS 经典框架
+# 4 个 destroy 算子 + 1 个 greedy recreate
+# 轮盘赌选择 + 权重衰减 + 分数更新
+
+def _alns_destroy_cheap(cur, P, v, rng, frac=0.10):
+    """Destroy cheapest attackers (lowest rem_cost)."""
+    rows, cols = P.shape
+    obj = _IncrementalObjective(P, v, cur)
+    rows_idx = np.arange(rows)
+    p_own = np.minimum(P[rows_idx, np.asarray(cur)], 1.0 - _EPS)
+    rem_cost = v[np.asarray(cur)] * obj.survival[np.asarray(cur)] * p_own / (1.0 - p_own)
+    k = max(2, int(rows * frac))
+    return set(int(i) for i in np.argsort(rem_cost)[:k])
+
+
+def _alns_destroy_random(cur, P, v, rng, frac=0.10):
+    """Destroy random subset of attackers."""
+    rows = len(cur)
+    k = max(2, int(rows * frac))
+    return set(int(i) for i in rng.choice(rows, k, replace=False))
+
+
+def _alns_destroy_high_residual(cur, P, v, rng, frac=0.10):
+    """Destroy all attackers on top-k high-residual targets (concentrate fire)."""
+    rows, cols = P.shape
+    cur_arr = np.asarray(cur)
+    obj = _IncrementalObjective(P, v, cur)
+    top_k = max(3, int(cols * 0.05))
+    # residual value per target
+    residual = v * obj.survival
+    high_res_targets = set(int(t) for t in np.argsort(-residual)[:top_k])
+    victims = set(int(i) for i in range(rows) if cur_arr[i] in high_res_targets)
+    # floor: ensure at least frac*rows victims; supplement with cheap if too few
+    floor_k = max(2, int(rows * frac * 0.5))
+    if len(victims) < floor_k:
+        p_own = np.minimum(P[np.arange(rows), cur_arr], 1.0 - _EPS)
+        rem_cost = v[cur_arr] * obj.survival[cur_arr] * p_own / (1.0 - p_own)
+        for i in np.argsort(rem_cost):
+            if int(i) not in victims:
+                victims.add(int(i))
+                if len(victims) >= floor_k:
+                    break
+    return victims
+
+
+def _alns_destroy_low_attacker(cur, P, v, rng, frac=0.10):
+    """Destroy attackers on underserved targets (few attackers → let more converge)."""
+    rows, cols = P.shape
+    cur_arr = np.asarray(cur)
+    attacker_count = np.zeros(cols, dtype=int)
+    for j in cur_arr:
+        attacker_count[int(j)] += 1
+    # targets with few attackers (bottom 10%)
+    low_k = max(3, int(cols * 0.10))
+    low_att_targets = set(int(t) for t in np.argsort(attacker_count)[:low_k])
+    victims = set(int(i) for i in range(rows) if cur_arr[i] in low_att_targets)
+    floor_k = max(2, int(rows * frac * 0.5))
+    if len(victims) < floor_k:
+        obj = _IncrementalObjective(P, v, cur)
+        p_own = np.minimum(P[np.arange(rows), cur_arr], 1.0 - _EPS)
+        rem_cost = v[cur_arr] * obj.survival[cur_arr] * p_own / (1.0 - p_own)
+        for i in np.argsort(rem_cost):
+            if int(i) not in victims:
+                victims.add(int(i))
+                if len(victims) >= floor_k:
+                    break
+    return victims
+
+
+def _alns_greedy_recreate(cur, P, v, victims, rng, top_n=5):
+    """Greedy reinsertion of victims (used by all ALNS destroy ops)."""
+    rows, cols = P.shape
+    cur_arr = np.asarray(cur)
+    surv = np.ones(cols, dtype=np.float64)
+    victim_set = set(int(i) for i in victims)
+    for i in range(rows):
+        if i not in victim_set:
+            surv[int(cur_arr[i])] *= (1.0 - P[i, int(cur_arr[i])])
+    out = list(cur)
+    victim_list = list(victims)
+    rng.shuffle(victim_list)
+    for i in victim_list:
+        gains = v * surv * P[i]
+        top = np.argsort(gains)[-top_n:]
+        j = int(top[int(rng.integers(len(top)))])
+        out[i] = j
+        surv[j] *= (1.0 - P[i, j])
+    return out
+
+
+class _ALNSDestroyPool:
+    """Adaptive Large Neighborhood Search destroy pool."""
+
+    OPS = {
+        "cheap": _alns_destroy_cheap,
+        "random": _alns_destroy_random,
+        "high_res": _alns_destroy_high_residual,
+        "low_attk": _alns_destroy_low_attacker,
+    }
+
+    def __init__(self):
+        self.names = list(self.OPS.keys())
+        self.weights = {n: 1.0 for n in self.names}
+        self.stats = {n: {"calls": 0, "wins": 0, "total_delta": 0.0}
+                      for n in self.names}
+
+    def select(self, rng):
+        """Roulette-wheel selection proportional to weights."""
+        w = np.array([self.weights[n] for n in self.names], dtype=np.float64)
+        if w.sum() < 1e-9:
+            w = np.ones_like(w)
+        probs = w / w.sum()
+        idx = rng.choice(len(self.names), p=probs)
+        return self.names[idx]
+
+    def update(self, name, delta_score):
+        """Update weight based on outcome. Called after tabu polish."""
+        self.stats[name]["calls"] += 1
+        self.stats[name]["total_delta"] += delta_score
+        # score: +0.5 if improved, +0.15 if neutral, -0.5 if degraded
+        reward = 0.5 if delta_score > 1e-9 else (-0.5 if delta_score < -1e-9 else 0.15)
+        # exponential moving average update
+        self.weights[name] = self.weights[name] * 0.7 + reward * 0.3
+
+    def decay(self, factor=0.85):
+        """Decay all weights to prevent fixation."""
+        for n in self.names:
+            self.weights[n] = max(0.1, self.weights[n] * factor)
+
+    def recent_best(self):
+        return max(self.names, key=lambda n: self.weights[n])
+
+    def summary(self):
+        return {n: {"w": round(self.weights[n], 3),
+                    "calls": self.stats[n]["calls"],
+                    "avg_delta": round(self.stats[n]["total_delta"] / max(1, self.stats[n]["calls"]), 4)}
+                for n in self.names}
+
+
 def _reflect_loop(P, v, inits, budget, scene_name, client):
     """
     v8 Reflective optimization loop with LLM-as-controller (θ embedding).
@@ -2407,12 +2549,13 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                    "n_candidates": len(candidates)})
 
 
-    # ★ v25: ReEvo-style evolutionary reflection loop
-    # - Elite pool (candidates, max 6) = Resende 2023 GRASP+PR elite set
-    # - REMO failure memory: skip known-bad restart directions
-    # - Multi-start tabu: GRASP + LLM-guided restart until Phase B budget exhausted
+    # ★ v25: ReEvo + ALNS adaptive destroy operators
+    # - Elite pool (Resende 2023 GRASP+PR)
+    # - REMO failure memory (mistake notebook)
+    # - ALNS destroy pool: 4 ops + roulette wheel + EMA weight update
     prev_advice = exp.get("advice") if exp and isinstance(exp, dict) else None
     failure_mem = _FailureMemory()
+    alns = _ALNSDestroyPool()
     r_loop = 2
     phase_b_max_s = float(os.environ.get("PROCESSOR_PHASE_B_MAX_S", "3"))
     phase_b_deadline = min(deadline, time.perf_counter() + phase_b_max_s)
@@ -2423,13 +2566,15 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
         if remaining < 1.8:
             break
 
-        # stagnation: 3+ rounds no improvement → break
+        # stagnation break
         if stagnation >= 3 and r_loop >= 3:
             break
 
         # ── Short-term reflection (LLM) ──
         diag = _diagnose(best, P, v)
         fm_summary = failure_mem.recent_summary(n=5)
+        alns_best = alns.recent_best()
+        alns_stats = alns.summary()
 
         advice = None
         try:
@@ -2437,7 +2582,9 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                 "processor_reflection", _REFLECT_INSTRUCTIONS,
                 {"scene": scene_name, "diagnostics": diag, "history": rounds,
                  "previous_advice": prev_advice,
-                 "failure_memory": fm_summary},
+                 "failure_memory": fm_summary,
+                 "alns_best_op": alns_best,
+                 "alns_stats": alns_stats},
                 _ADVICE_SCHEMA,
                 budget=max(3.0, min(10.0, remaining - 1.0)),
             )
@@ -2459,10 +2606,22 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
             strat = "grasp_restart"
             llm_focus = []
 
-        # ── Pick start: GRASP or LLM-guided restart ──
-        if strat == "grasp_restart" or not llm_focus:
+        # ── Pick start: 3 choices ──
+        # 1) ALNS destroy-recreate (from best) — 40% chance when stagnating
+        # 2) GRASP (fresh start)
+        # 3) LLM-guided restart (from best)
+        use_alns = (rng.random() < 0.40 and stagnation >= 1)
+
+        if use_alns:
+            op_name = alns.select(rng)
+            frac = float(np.clip(llm_frac, 0.05, 0.25))
+            victims = _ALNSDestroyPool.OPS[op_name](best, P, v, rng, frac=frac)
+            start = _alns_greedy_recreate(best, P, v, victims, rng, top_n=5)
+            start_tag = f"alns_{op_name}"
+        elif strat == "grasp_restart" or not llm_focus:
             start = _grasp_solution(P, v, rng,
                                     alpha=float(advice.get("grasp_alpha", rng.uniform(0.15, 0.45))))
+            start_tag = "grasp"
         else:
             focus_set = set(int(t) for t in llm_focus
                             if isinstance(t, (int, float)) and 0 <= int(t) < P.shape[1])
@@ -2485,6 +2644,7 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
 
             start = _llm_guided_restart(best, P, v, rng, focus_set, frac,
                                         grad_top_hint=grad_top_hint)
+            start_tag = "llm_guided"
 
         # ── tabu polish (0.8s) ──
         sub_dl = min(deadline, time.perf_counter() + 0.8)
@@ -2492,8 +2652,13 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                                        theta=None, gating=None)
         candidates = _add_candidate(candidates, loc, loc_score)
 
+        # ── ALNS weight update (only for ALNS starts) ──
+        if use_alns:
+            alns.update(op_name, loc_score - best_score)
+
         # ── failure memory + update best ──
-        failure_mem.record(llm_focus, loc_score, best_score, llm_frac, note=strat)
+        failure_mem.record(llm_focus, loc_score, best_score, llm_frac,
+                           note=f"{strat}/{start_tag}")
 
         if loc_score > best_score + 1e-12:
             best, best_score = loc, loc_score
@@ -2506,12 +2671,17 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                  "score": round(loc_score, 2),
                  "delta_vs_best": round(loc_score - best_score, 2),
                  "strategy": strat,
+                 "start_tag": start_tag,
+                 "alns_op": op_name if use_alns else None,
                  "restart_focus": list(llm_focus)[:5],
                  "restart_ruin_frac": round(float(llm_frac), 3),
                  "elite_n": len(candidates),
                  "reasoning": advice.get("reasoning", "")}
         rounds.append(entry)
         r_loop += 1
+
+    # ALNS decay at end of Phase B
+    alns.decay(0.85)
 
     # ★ v24: Phase C/D 全部砍掉! 省时间给 Phase A/B
     # final_selection: 直接用 best 变量 (v23 修复: candidates max_n=6 会挤掉 Phase A 冠军)

@@ -7,4 +7,3 @@
 # processor.py v19 的数值搜索需要 NumPy/SciPy；版本同时覆盖 Python 3.11 和 3.12。
 numpy==1.26.4
 scipy==1.13.1
-

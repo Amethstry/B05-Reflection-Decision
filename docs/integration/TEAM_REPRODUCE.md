@@ -30,14 +30,15 @@ scipy==1.13.1
 
 ## 3. 准备官方自测数据（clone 后必须做）
 
-`data/selftest/` 被 `.gitignore` 排除，clone 下来是空的。需要把官方 `赛题自测场景.zip` 解压到该目录：
+`data/selftest/` 被 `.gitignore` 排除，clone 下来是空的。仓库是公开的，**不要把官方数据提交上去**；把通过队内渠道拿到的官方 zip 路径传给脚本：
 
 ```bash
-mkdir -p data/selftest
-python3 -m zipfile -e /path/to/赛题自测场景.zip data/selftest/
-# 如果解压后多套了一层目录，把 scene*.json 移到 data/selftest/ 顶层
+python3 scripts/setup_selftest.py \
+  --zip /path/to/赛题自测场景.zip
 ls data/selftest/scene*.json | wc -l   # 应为 10
 ```
+
+脚本会只解压 10 个官方场景文件，校验文件名、大小和 SHA-256；已存在时需显式加 `--force`。
 
 官方数据由团队通过允许渠道取得；不要把它提交进公开仓库。没有这 10 个文件时，`test_processor_contract` 和全量运行会失败。详细说明见 [官方自测数据配置](../operations/SELFTEST_DATA_SETUP.md)。
 

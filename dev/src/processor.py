@@ -2563,7 +2563,7 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     failure_mem = _FailureMemory()
     alns = _ALNSDestroyPool()
     r_loop = 2
-    phase_b_max_s = float(os.environ.get("PROCESSOR_PHASE_B_MAX_S", "3"))
+    phase_b_max_s = float(os.environ.get("PROCESSOR_PHASE_B_MAX_S", "35"))
     phase_b_deadline = min(deadline, time.perf_counter() + phase_b_max_s)
     stagnation = 0
     # ★ v25.1: 累计莫比乌斯拓扑状态 — 喂给 LLM 诊断
@@ -2574,8 +2574,8 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
         if remaining < 1.8:
             break
 
-        # stagnation break
-        if stagnation >= 3 and r_loop >= 3:
+        # stagnation: 2+ rounds no improvement → break (省 LLM 调用)
+        if stagnation >= 2 and r_loop >= 2:
             break
 
         # ── Short-term reflection (LLM) + ★ v25.1 莫比乌斯拓扑诊断 ──
@@ -2604,10 +2604,26 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
             mobius_ctx = "No moebius data yet (Phase A just finished)"
 
         advice = None
+        # ★ v25.2: tabu polish 与 LLM 并行 — 等 LLM 响应期间从 best 出发跑个快速 tabu
+        import threading as _th
+        _bg_best_ref = [None, None]  # [new_best, new_score] 后台线程写入
+        def _bg_tabu_polish():
+            try:
+                bg_deadline = min(deadline, time.perf_counter() + 0.8)
+                bg_loc, bg_score, _ = _tabu_search(best, P, v, bg_deadline,
+                                                     theta=None, gating=None)
+                _bg_best_ref[0] = bg_loc
+                _bg_best_ref[1] = bg_score
+            except Exception:
+                pass
+        bg_thread = _th.Thread(target=_bg_tabu_polish, daemon=True)
+        bg_thread.start()
+
         try:
             advice = client.complete(
                 "processor_reflection", _REFLECT_INSTRUCTIONS,
-                {"scene": scene_name, "diagnostics": diag, "history": rounds,
+                {"scene": scene_name, "diagnostics": diag,
+                 "history": rounds[-1:] if rounds else [],
                  "previous_advice": prev_advice,
                  "failure_memory": fm_summary,
                  "alns_best_op": alns_best,
@@ -2615,13 +2631,18 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                  "mobius_topology": mobius_ctx,
                  "mobius_meta": last_mobius or {}},
                 _ADVICE_SCHEMA,
-                budget=max(3.0, min(10.0, remaining - 1.0)),
+                budget=max(10.0, min(20.0, remaining - 2.0)),
             )
         except Exception as exc:
             advice = {"strategy": "guided_ruin",
                       "reasoning": f"LLM failed ({exc}); default",
                       "restart_focus": [], "restart_ruin_frac": 0.10}
         prev_advice = advice
+        bg_thread.join(timeout=0.5)  # 等后台 tabu 跑完
+
+        # ★ 如果后台 tabu 刷新了 best，立即采纳！
+        if _bg_best_ref[0] is not None and _bg_best_ref[1] > best_score + 1e-12:
+            best, best_score = _bg_best_ref[0], _bg_best_ref[1]
 
         strat = advice.get("strategy", "guided_ruin")
         llm_focus = advice.get("restart_focus") or advice.get("focus_targets", [])

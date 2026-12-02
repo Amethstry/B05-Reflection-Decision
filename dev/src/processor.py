@@ -492,6 +492,28 @@ def _best_pair_swap(cur, obj, P, v, rows_idx):
     return i1, i2, float(delta[i1, i2])
 
 
+def _best_pair_swap_sub(cur, obj, P, v, sub_idx):
+    """v19: subset pair-swap — both rows restricted to sub_idx.
+    数学与 _best_pair_swap 一致, 但 delta 只在子集×子集上构造:
+      A[a1,a2] = v[J2]·surv[J2] · (1 - (1-P[sub1,J2])/(1-P[sub2,J2]))
+      B[a1,a2] = v[J1]·surv[J1] · (1 - (1-P[sub2,J1])/(1-P[sub1,J1]))
+    返回全局行号 (sub[a1], sub[a2])。"""
+    sub = np.asarray(sub_idx, dtype=np.int64)
+    n = len(sub)
+    J = np.asarray(cur)[sub]                       # targets of subset rows
+    vs = v[J] * obj.survival[J]
+    own = P[sub, J]                                # P[i, cur[i]] for subset
+    T = P[sub][:, J]                               # T[a1,a2] = P[sub[a1], J[a2]]
+    A = vs[np.newaxis, :] * (1.0 - (1.0 - T) / (1.0 - own)[np.newaxis, :])
+    B = vs[:, np.newaxis] * (1.0 - (1.0 - T.T) / (1.0 - own)[:, np.newaxis])
+    delta = A + B
+    delta[np.arange(n), np.arange(n)] = -np.inf    # a1 == a2 forbidden
+    delta[J[:, np.newaxis] == J[np.newaxis, :]] = -np.inf  # same-target no-op
+    flat = int(np.argmax(delta))
+    a1, a2 = divmod(flat, n)
+    return int(sub[a1]), int(sub[a2]), float(delta[a1, a2])
+
+
 # ──────────────────────────────────────────────────────────────────────
 # v12: Evolver — 超立方体上的演化策略 + LLM 调控
 # ──────────────────────────────────────────────────────────────────────
@@ -914,7 +936,44 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
     cut_budget = 2   # v17.2 剪开重启预算 (防预算浪费)
     # ★ v17.3 拓扑深层状态 — fundamental group ≅ Z
     orbit_delta = 0.0       # 环绕增益: 每次扫描后 best - 扫描前 best
-    orbit_no_gain = 0       # 连续 ≥3 圈 best 无增量 = 同一 basin 打转
+    orbit_no_gain = 0       # 连续 ≥2 圈 best 无增量 = 同一 basin 打转
+
+    # ★ v19 嵌套分形莫比乌斯 — 剪开算子 (closure, 复用 v17.1 fresh-delta 扫描)
+    def _sweep(rows_list):
+        """对行子集做莫比乌斯不动点遍历, 返回累计移动数。
+        rows_list 是该子环的 Gray 序行号排列。
+        v19 语义: 子环 = 父环沿中线剪开的一半 — 相套嵌套。"""
+        nonlocal cur_score
+        total = 0
+        for _pass in range(4):
+            n_moves = 0
+            for gi in rows_list:
+                gi = int(gi)
+                add_g = (obj.v * obj.survival) * P[gi]
+                p_old_g = min(P[gi, cur[gi]], 1.0 - _EPS)
+                remove_g = (-obj.v[cur[gi]] * obj.survival[cur[gi]]
+                            * p_old_g / (1.0 - p_old_g))
+                d_row = add_g + remove_g
+                d_row[cur[gi]] = -np.inf
+                if float(d_row.max()) <= 1e-9:
+                    continue
+                jc = int(np.argmax(d_row))
+                sc2 = cur_score + float(d_row[jc])
+                if sc2 > cur_score + 1e-9 and (
+                    tabu_until[gi, cur[gi]] <= it or sc2 > best_score
+                ):
+                    j_old_g = cur[gi]
+                    obj.apply(gi, j_old_g, jc)
+                    cur[gi] = jc
+                    j_old_arr[gi] = jc
+                    tabu_until[gi, j_old_g] = it + max(1, tenure // 2)
+                    cur_score = sc2
+                    n_moves += 1
+            if n_moves == 0:
+                break  # 该子环不动点 — 整圈无改进
+            total += n_moves
+        return total
+
     while it < max_iter and time.perf_counter() < deadline:
         it += 1
         use_focus = (focus_rows is not None and focus_cols is not None
@@ -1065,37 +1124,57 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
                 # ★ v17.2 单侧性 — 正反双面扫描:
                 # 绕一圈回到同一行, 但视角翻到"另一面" → 换移动算子
                 if moebius_n % 2 == 1:
-                    # ---- 正面: 1-opt Gray 环不动点遍历 (v17.1) ----
+                    # ---- 正面: 1-opt 全环不动点遍历 (v17.1) ----
                     gray_rows = _gray_permutation(rows, phase=phase, reverse=False)
-                    for _pass in range(4):
-                        n_moves = 0
-                        for gi in gray_rows:
-                            gi = int(gi)
-                            add_g = (obj.v * obj.survival) * P[gi]
-                            p_old_g = min(P[gi, cur[gi]], 1.0 - _EPS)
-                            remove_g = (-obj.v[cur[gi]] * obj.survival[cur[gi]]
-                                        * p_old_g / (1.0 - p_old_g))
-                            d_row = add_g + remove_g
-                            d_row[cur[gi]] = -np.inf
-                            if float(d_row.max()) <= 1e-9:
-                                continue
-                            jc = int(np.argmax(d_row))
-                            sc2 = cur_score + float(d_row[jc])
-                            if sc2 > cur_score + 1e-9 and (
-                                tabu_until[gi, cur[gi]] <= it or sc2 > best_score
-                            ):
-                                j_old_g = cur[gi]
-                                obj.apply(gi, j_old_g, jc)
-                                cur[gi] = jc
-                                j_old_arr[gi] = jc
-                                # ★ v17.2 单边性 — 惩罚只有一面: tenure 减半,
-                                # 扫描移动更灵活, 主循环可以更快重新访问
-                                tabu_until[gi, j_old_g] = it + max(1, tenure // 2)
-                                cur_score = sc2
-                                n_moves += 1
-                        if n_moves == 0:
-                            break  # 整圈无改进 — Gray 环局部最优点
-                        scan_moves += n_moves
+                    scan_moves = _sweep(gray_rows)
+                    # ★ v19 嵌套分形拆分 — 莫比乌斯剪开 → 相套子环:
+                    # 全环不动点后, 沿环序列中线剪开 → 2 个相套半环。
+                    # ★ 关键: 两个子环各用"一面"的算子 (单侧性!):
+                    #   A 环 = 正面 1-opt 精修; B 环 = 反面 子环内 2-opt。
+                    # (纯 1-opt 子环拆分是死代码 — 全环不动点已含所有子集)
+                    # 再不动点 → 4 个 1/4 环; 最多 3 层分形。
+                    # 数学: 莫比乌斯带剪开第 N 次 → 2^N 个相套环。
+                    if scan_moves == 0 and rows >= 16:
+                        rings = [list(gray_rows)]
+                        for _depth in range(1, 4):
+                            next_rings = []
+                            any_moves = 0
+                            for ring in rings:
+                                r_n = len(ring)
+                                if r_n < 8:
+                                    continue
+                                half = r_n // 2
+                                sub_a, sub_b = ring[:half], ring[half:]
+                                # A 环: 正面 1-opt 精修
+                                any_moves += _sweep(sub_a)
+                                # B 环: 反面 子环内 2-opt pair-swap
+                                if len(sub_b) >= 4:
+                                    for _rep in range(3):
+                                        p_i1, p_i2, p_gain = _best_pair_swap_sub(
+                                            cur, obj, P, obj.v, sub_b)
+                                        if p_gain <= 1e-9:
+                                            break
+                                        p_j1, p_j2 = cur[p_i1], cur[p_i2]
+                                        aspirate = cur_score + p_gain > best_score
+                                        if not ((tabu_until[p_i1, p_j1] <= it
+                                                 or aspirate) and
+                                                (tabu_until[p_i2, p_j2] <= it
+                                                 or aspirate)):
+                                            break
+                                        obj.apply(p_i1, p_j1, p_j2)
+                                        obj.apply(p_i2, p_j2, p_j1)
+                                        cur[p_i1], cur[p_i2] = p_j2, p_j1
+                                        j_old_arr[p_i1], j_old_arr[p_i2] = p_j2, p_j1
+                                        t_half2 = max(1, tenure // 2)
+                                        tabu_until[p_i1, p_j1] = it + t_half2
+                                        tabu_until[p_i2, p_j2] = it + t_half2
+                                        cur_score += p_gain
+                                        any_moves += 1
+                                next_rings.extend([sub_a, sub_b])
+                            scan_moves += any_moves
+                            if any_moves > 0:
+                                break  # 某层子环有增益 — 回主循环
+                            rings = next_rings  # 全部不动点 → 再剪开一层
                 else:
                     # ---- 反面: 2-opt pair-swap 扫描 (另一面的算子) ----
                     for _rep in range(min(5, max(1, rows // 2))):

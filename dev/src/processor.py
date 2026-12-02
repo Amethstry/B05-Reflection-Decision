@@ -1198,33 +1198,10 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             i_move, j_new = divmod(flat, cols)
             gain = float(masked[i_move, j_new])
 
-            # ★ v16 群论 Cayley 扩展 — 每步都算 2-opt pair swap
-            # 当前 Cayley 图 G = Cay(Z_2^rows, 1-opt)，直径 = rows
-            # Cayley 扩展 G' = Cay(G, 1-opt ∪ 2-opt pair-swap)，直径 ≈ rows/2
-            # _best_pair_swap 已 numpy 向量化 → O(rows²) 和 1-opt 同量级
-            if rows > 4 and it % 3 == 0:  # 每 3 步插一次 2-opt
-                try:
-                    p_i1, p_i2, p_gain = _best_pair_swap(cur, obj, P, obj.v, rows_idx)
-                    if p_gain > 1e-9 and p_gain > gain:
-                        p_j1, p_j2 = cur[p_i1], cur[p_i2]
-                        # tabu 检查: 两个 (i, j_old) 都过期或 aspirate
-                        t_ok = ((tabu_until[p_i1, p_j1] <= it) or (cur_score + p_gain > best_score))
-                        t_ok &= ((tabu_until[p_i2, p_j2] <= it) or (cur_score + p_gain > best_score))
-                        if t_ok:
-                            # ★ Cayley 扩展生成元生效 — 一次性 apply pair swap
-                            # (survival 是乘积，不能拆两次加 delta)
-                            obj.apply(p_i1, p_j1, p_j2)
-                            obj.apply(p_i2, p_j2, p_j1)
-                            cur[p_i1], cur[p_i2] = p_j2, p_j1
-                            j_old_arr[p_i1], j_old_arr[p_i2] = p_j2, p_j1
-                            tabu_until[p_i1, p_j1] = it + tenure
-                            tabu_until[p_i2, p_j2] = it + tenure
-                            cur_score += p_gain
-                            stall = 0
-                            # 直接跳到下一次迭代（跳过后面的 1-opt apply）
-                            continue
-                except Exception:
-                    pass
+            # ★ v16 Cayley 扩展 — 已废弃:
+            # _best_pair_swap 400×400 = 3.6ms/次, it%3 调用 2964 次 = 10.7s / 15s!
+            # 占 tabu 总时间的 69%! 增益可忽略 (pair swap 找到的 gain 几乎总 < 1-opt).
+            # 保留 stall 时的 2-opt escape (低频, 有用)
         if gain == -np.inf:
             break
 

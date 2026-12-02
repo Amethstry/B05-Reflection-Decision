@@ -367,6 +367,43 @@ def _hungarian_plus(P, v):
     return result
 
 
+def _baseline_assignment(P, v, seconds=None):
+    """Fast deterministic baseline: Hungarian + multi-order greedy + short tabu.
+
+    The pure Hungarian assignment optimizes a linear surrogate and ignores the
+    diminishing returns of multiple attackers on one target.  A few greedy
+    marginal-gain starts plus a short tabu polish recover most of that gap
+    while remaining fast enough for the no-reflection mode.
+    """
+    rows, cols = P.shape
+    candidates = [_hungarian_plus(P, v)]
+    orders = [
+        list(range(rows)),
+        list(np.argsort(-(P * v).max(axis=1))),
+        list(np.argsort(-(P * v).sum(axis=1))),
+        list(reversed(range(rows))),
+    ]
+    for order in orders:
+        survival = np.ones(cols, dtype=np.float64)
+        result = [0] * rows
+        for i in order:
+            gains = v * survival * P[i]
+            j = int(np.argmax(gains))
+            result[i] = j
+            survival[j] *= 1.0 - P[i, j]
+        candidates.append(result)
+    best = max(candidates, key=lambda result: _destroyed_value(result, P, v))
+    if seconds is None:
+        try:
+            seconds = float(os.environ.get("PROCESSOR_NORETHINK_SEARCH_SECONDS", "0.5"))
+        except ValueError:
+            seconds = 0.5
+    seconds = max(0.0, min(2.0, seconds))
+    if seconds > 0:
+        best, _ = _tabu_search(best, P, v, time.perf_counter() + seconds)
+    return best
+
+
 def _diversified_inits(P, v, n=5, seed=20261202):
     """构造 n 个多样化初始解（真正的多起点）。
 
@@ -2227,7 +2264,7 @@ def process(scene, mode):
             ctx = None
 
     if mode == "norethink":
-        result = _hungarian_plus(P, v)
+        result = _baseline_assignment(P, v)
         rounds = None
     else:
         # rethink budget in seconds; >= 15s enables LLM reflection rounds.

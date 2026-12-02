@@ -1810,11 +1810,34 @@ class _FakeAdvisor:
 
     def complete(self, stage, instructions, data, schema, *, budget=None):
         diag = data.get("diagnostics", {})
-        focus = [t["target"] for t in diag.get("top_residual_targets", [])[:5]]
+        destroy_rate = diag.get("destroy_rate", 0.5)
+        top_res = diag.get("top_residual_targets", [])
+
+        # ★ v24: restart_focus = 动态算 underserved targets
+        med_att = 0
+        if top_res:
+            atts = [t["attackers"] for t in top_res]
+            med_att = float(np.median(atts))
+        restart_focus = [t["target"] for t in top_res
+                         if t["attackers"] <= med_att][:6] or \
+                        [t["target"] for t in top_res[:5]]
+
+        # ★ v24: 早停审计 — 假 plateau 就多跑
+        plateau = data.get("plateau", {})
+        keep_searching = False
+        extra_seconds = 0
+        if plateau and plateau.get("early_stop_triggered"):
+            # destroy_rate 低 + 有 underserved = 假 plateau!
+            if destroy_rate < 0.85 and len(restart_focus) >= 2:
+                keep_searching = True
+                extra_seconds = 2.0
+
+        # 复用旧 focus (兼容 Phase B 入口的 focus_targets)
+        focus = [t["target"] for t in top_res[:5]]
+
         # Simulate LLM θ update: take current_theta, nudge slightly toward
         # what would help this specific scene (low dest rate → more exploration).
         cur_theta = data.get("current_theta")
-        destroy_rate = diag.get("destroy_rate", 0.5)
         if cur_theta is not None and len(cur_theta) == _STRATEGY_EMBEDDING_DIM:
             theta_out = list(cur_theta)
             if destroy_rate < 0.8:          # weak scene → explore more
@@ -1837,7 +1860,7 @@ class _FakeAdvisor:
             gate_w = [min(1.0, cur_w[0]+0.1), cur_w[1], cur_w[2], cur_w[3]]
             gate_b = cur_b - 0.1
 
-        # ★ v12: fake LLM 也调控演化压力 — 模拟真实 LLM 的 pressure 设置
+        # ★ v12: fake LLM 也调控演化压力
         if destroy_rate < 0.80:          # 弱场景 → 高压，大变异
             pressure_level = 0.5
             mutation_rate = 0.15
@@ -1851,9 +1874,17 @@ class _FakeAdvisor:
             mutation_rate = 0.08
             elite_ratio = 0.28
 
+        # ★ v24: restart_ruin_frac 根据 destroy_rate 动态调
+        if destroy_rate < 0.80:
+            restart_ruin_frac = 0.15   # 难场 → 重建多一些
+        elif destroy_rate < 0.90:
+            restart_ruin_frac = 0.10
+        else:
+            restart_ruin_frac = 0.08   # 简单场 → 精修
+
         return {
-            "reasoning": f"fake advisor: destroy_rate={destroy_rate}, θ+gating+pressure tuned",
-            "strategy": "guided_ruin" if destroy_rate < 0.8 else "grasp_restart",
+            "reasoning": f"fake advisor: destroy_rate={destroy_rate}, restart_focus={restart_focus[:3]}...",
+            "strategy": "guided_ruin" if destroy_rate < 0.92 else "keep_current",
             "focus_targets": focus,
             "ruin_fraction": 0.08,
             "grasp_alpha": 0.3,
@@ -1863,6 +1894,11 @@ class _FakeAdvisor:
             "pressure_level": pressure_level,
             "mutation_rate": mutation_rate,
             "elite_ratio": elite_ratio,
+            # ★ v24: LLM 真正干活的三件事
+            "keep_searching": keep_searching,
+            "extra_seconds": extra_seconds,
+            "restart_focus": restart_focus,
+            "restart_ruin_frac": restart_ruin_frac,
         }
 
 

@@ -2885,7 +2885,11 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
         r_loop += 1
 
     # ══════════════════════════════════════════════════════════════════════
-    # ★ 等后台 LLM 返回 → 审计证据! → 用真实 advice 做 final polish
+    # ★ 等后台 LLM 返回 → 审计证据! → 用 LLM 真正干活!
+    # v25.8 修复: LLM 返回的 θ/gate/pressure 全丢了!
+    #   - strategy_embedding → _theta_params() → tabu tenure/focus_rate
+    #   - gate_w[4] + gate_b + pressure_level → TabuGating → tabu delta 偏置
+    #   - restart_focus + mobius_action → 原本就用
     # ══════════════════════════════════════════════════════════════════════
     _llm_wait = max(0.0, 8.0 - (time.perf_counter() - _llm_launch_t0))
     llm_thread.join(timeout=_llm_wait + 2.0)  # 多等 2s 保险
@@ -2896,13 +2900,37 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     elif _bg_llm_result[0] is not None:
         real_advice = _bg_llm_result[0]
         prev_advice = real_advice
-        # ★ 审计证据: rounds 里会存 LLM reasoning; process() 结尾 ctx.log 会存所有 rounds
     else:
         real_advice = {"strategy": "guided_ruin",
                       "reasoning": "LLM timeout; Bridge fallback",
                       "restart_focus": [], "restart_ruin_frac": 0.12}
 
-    # ── LLM advice 做 final polish (真实 LLM 建议!) ──
+    # ── ★ v25.8: 从 LLM advice 构造 theta + gating ──
+    # 之前全丢了! 现在真正传给 tabu!
+    llm_theta = None
+    llm_gating = None
+    try:
+        raw_theta = real_advice.get("strategy_embedding")
+        if raw_theta is not None:
+            llm_theta = _theta_params(_normalize_theta(raw_theta))
+    except Exception:
+        pass
+
+    try:
+        llm_w = real_advice.get("gate_w")
+        llm_b = real_advice.get("gate_b", 0.0)
+        llm_pressure = real_advice.get("pressure_level", 0.0)
+        if llm_w is not None:
+            llm_gating = TabuGating(w=llm_w, b=llm_b)
+            llm_gating.pressure_level = llm_pressure
+            if "mutation_rate" in real_advice:
+                llm_gating.mutation_rate = real_advice["mutation_rate"]
+            if "elite_ratio" in real_advice:
+                llm_gating.elite_ratio = real_advice["elite_ratio"]
+    except Exception:
+        pass
+
+    # ── LLM 真正干活! 用 theta/gating + restart_focus 跑完整 LLM-guided tabu ──
     real_focus = real_advice.get("restart_focus") or real_advice.get("focus_targets", [])
     real_frac = real_advice.get("restart_ruin_frac") or real_advice.get("ruin_fraction", 0.12)
     real_strat = real_advice.get("strategy", "guided_ruin")
@@ -2936,11 +2964,14 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
         final_start = _grasp_solution(P, v, rng)
         final_start_tag = "grasp_final"
 
-    final_dl = min(deadline, time.perf_counter() + 0.5)
+    # ★ 给 LLM-guided tabu 更多时间 (Bridge Loop 已经跑了 2.5s)
+    llm_guided_dl = min(deadline, time.perf_counter() + 2.0)  # 2s 不是 0.5s!
     final_bridge = _mobius_bridge(last_mobius, real_advice, rows=P.shape[0])
-    final_loc, final_score, final_mobius = _tabu_search(final_start, P, v, final_dl,
-                                                          theta=None, gating=None,
-                                                          mobius_action=final_bridge)
+    final_loc, final_score, final_mobius = _tabu_search(
+        final_start, P, v, llm_guided_dl,
+        theta=llm_theta,      # ★ v25.8: 传 LLM theta!
+        gating=llm_gating,    # ★ v25.8: 传 LLM gating!
+        mobius_action=final_bridge)
     candidates = _add_candidate(candidates, final_loc, final_score)
     if final_score > best_score + 1e-12:
         best, best_score = final_loc, final_score
@@ -2951,6 +2982,9 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                    "strategy": real_strat, "start_tag": final_start_tag,
                    "restart_focus": list(real_focus)[:5],
                    "restart_ruin_frac": round(float(real_frac), 3),
+                   "llm_theta_used": llm_theta is not None,
+                   "llm_gating_used": llm_gating is not None,
+                   "llm_pressure": real_advice.get("pressure_level", 0.0),
                    "reasoning": real_advice.get("reasoning", "")})
 
     # ALNS decay at end of Phase B

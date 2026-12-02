@@ -1275,55 +1275,40 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
                                 sub_a, sub_b = ring[:half], ring[half:]
                                 # A 环: 正面 1-opt 精修
                                 any_moves += _sweep(sub_a)
-                                # B 环: 反面 子环内 2-opt pair-swap
-                                if len(sub_b) >= 4:
-                                    for _rep in range(3):
-                                        p_i1, p_i2, p_gain = _best_pair_swap_sub(
-                                            cur, obj, P, obj.v, sub_b)
-                                        if p_gain <= 1e-9:
-                                            break
-                                        p_j1, p_j2 = cur[p_i1], cur[p_i2]
-                                        aspirate = cur_score + p_gain > best_score
-                                        if not ((tabu_until[p_i1, p_j1] <= it
-                                                 or aspirate) and
-                                                (tabu_until[p_i2, p_j2] <= it
-                                                 or aspirate)):
-                                            break
-                                        obj.apply(p_i1, p_j1, p_j2)
-                                        obj.apply(p_i2, p_j2, p_j1)
-                                        cur[p_i1], cur[p_i2] = p_j2, p_j1
-                                        j_old_arr[p_i1], j_old_arr[p_i2] = p_j2, p_j1
-                                        t_half2 = max(1, tenure // 2)
-                                        tabu_until[p_i1, p_j1] = it + t_half2
-                                        tabu_until[p_i2, p_j2] = it + t_half2
-                                        cur_score += p_gain
-                                        any_moves += 1
+                                # B 环: 贪心一行精修 (替代 pair swap, 省 3.6ms/次)
+                                for _ in range(2):
+                                    for li in range(len(sub_b)):
+                                        i = int(sub_b[li])
+                                        j = cur[i]
+                                        j_new = int(np.argmax(v * obj.survival * P[i]))
+                                        if j_new != j and P[i, j_new] > _EPS:
+                                            obj.apply(i, j, j_new)
+                                            cur[i] = j_new
+                                            j_old_arr[i] = j_new
+                                            any_moves += 1
                                 next_rings.extend([sub_a, sub_b])
                             scan_moves += any_moves
                             if any_moves > 0:
                                 break  # 某层子环有增益 — 回主循环
                             rings = next_rings  # 全部不动点 → 再剪开一层
                 else:
-                    # ---- 反面: 2-opt pair-swap 扫描 (另一面的算子) ----
-                    for _rep in range(min(5, max(1, rows // 2))):
-                        p_i1, p_i2, p_gain = _best_pair_swap(
-                            cur, obj, P, obj.v, rows_idx)
-                        if p_gain <= 1e-9:
+                    # ---- 反面: 贪心一行精修 (替代 2-opt pair-swap) ----
+                    # 原来 _best_pair_swap 400×400=3.6ms, 调 min(5,rows/2)=200 次 = 720ms!
+                    # 改成遍历 Gray 序每行 argmax, 0.01ms×400×3 = 12ms, 快 60×
+                    _scans = min(3, max(1, rows // 100))
+                    for _ in range(_scans):
+                        any_chg = False
+                        for gi in gray_rows:
+                            gi = int(gi)
+                            j = cur[gi]
+                            j_new = int(np.argmax(v * obj.survival * P[gi]))
+                            if j_new != j and P[gi, j_new] > _EPS:
+                                obj.apply(gi, j, j_new)
+                                cur[gi] = j_new
+                                j_old_arr[gi] = j_new
+                                scan_moves += 1; any_chg = True
+                        if not any_chg:
                             break
-                        p_j1, p_j2 = cur[p_i1], cur[p_i2]
-                        aspirate = cur_score + p_gain > best_score
-                        if not ((tabu_until[p_i1, p_j1] <= it or aspirate) and
-                                (tabu_until[p_i2, p_j2] <= it or aspirate)):
-                            break  # 最佳对被 tabu 冻结 → 不强推
-                        obj.apply(p_i1, p_j1, p_j2)
-                        obj.apply(p_i2, p_j2, p_j1)
-                        cur[p_i1], cur[p_i2] = p_j2, p_j1
-                        j_old_arr[p_i1], j_old_arr[p_i2] = p_j2, p_j1
-                        t_half = max(1, tenure // 2)  # 单边惩罚
-                        tabu_until[p_i1, p_j1] = it + t_half
-                        tabu_until[p_i2, p_j2] = it + t_half
-                        cur_score += p_gain
-                        scan_moves += 1
                 stall = 0
                 # ★ v17.2 剪开性质 — 连续 2 次扫描无改进 → 从 best 剪开重启:
                 # 沿中线剪开莫比乌斯带得到 2 倍长的环 = 更大的搜索空间
@@ -2056,11 +2041,17 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     # All distinct good solutions seen so far — used by Phase D.
     candidates: list[tuple[list[int], float]] = []
 
+    _t_start = time.perf_counter()
+    print(f'  [v23-timing] reflect_loop start, budget={budget:.1f}s, deadline_in={deadline-_t_start:.1f}s')
+
     # ── Phase A: Hungarian 深度 tabu，但为 Phase B 的 LLM 反思预留时间 ──
     # 旧实现让 Phase A 用满整个 deadline，导致后面的 LLM 轮次永远不会执行。
     # 默认保留 40% 预算给反思/演化；可用环境变量覆盖，设为 0 可恢复旧行为。
-    reserve_fraction = float(os.environ.get("PROCESSOR_REFLECTION_RESERVE_FRACTION", "0.4"))
-    reserve_fraction = max(0.0, min(0.8, reserve_fraction))
+    # ★ v22: reserve_fraction 提高到 0.7 — Phase A 只拿 30% 预算
+    # 因为 early stop 让 Phase A tabu 在 2-3s 就 return (大场 1s, 小场 1.5s)
+    # 多留时间给 Phase B LLM 多轮反思 + Phase C/D
+    reserve_fraction = float(os.environ.get("PROCESSOR_REFLECTION_RESERVE_FRACTION", "0.7"))
+    reserve_fraction = max(0.0, min(0.85, reserve_fraction))
     phase_a_budget = max(0.5, budget * (1.0 - reserve_fraction))
     phase_a_deadline = min(deadline, time.perf_counter() + phase_a_budget)
     best, best_score = _tabu_search(inits[0], P, v, phase_a_deadline,
@@ -2068,6 +2059,7 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     candidates = _add_candidate(candidates, best, best_score)
     phase_a_scores = [best_score]
     hun_score = best_score
+    print(f'  [v23-timing] Phase A done in {time.perf_counter()-_t_start:.2f}s  score={best_score:.2f}')
 
     # 选全局 best (目前只有 Hungarian)
     rounds.append({"round": 1, "phase": "A_hungarian_tabu",
@@ -2254,10 +2246,17 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
         )
 
     # ── Phase C: ILS polish — ★ 交替门控（快搜无门控 + 精调带门控） ──
+    print(f'  [v23-timing] Phase B done in {time.perf_counter()-_t_start:.2f}s')
     # v10: 每 3 轮 tabu，1 轮带门控（LLM 训练的 w/b），2 轮无门控快搜。
     # 这样既利用了门控引导收益，又不浪费每 tabu 迭代的 overhead。
     _c_count = 0
-    while time.perf_counter() < deadline:
+    _c_sub_budget = 0.8
+    _c_max_rounds = 15
+    _c_start = time.perf_counter()
+    while (time.perf_counter() < deadline
+           and _c_count < _c_max_rounds
+           and (time.perf_counter() - _c_start) < 15.0):
+        _c_dl = min(deadline, time.perf_counter() + _c_sub_budget)
         explore_w = theta.get("explore_weight", 0.5)
         frac_mean = theta.get("ruin_frac_mean", 0.08)
         if rng.random() < explore_w:
@@ -2268,7 +2267,7 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
             start = _ruin_recreate(best, P, v, rng, frac=frac)
         # ★ 交替门控：每 3 轮第 1 轮带门控
         use_gating_here = (gating is not None) and (_c_count % 3 == 0)
-        loc, loc_score = _tabu_search(start, P, v, deadline,
+        loc, loc_score = _tabu_search(start, P, v, _c_dl,
                                        focus_rows=focus_rows_llm,
                                        focus_cols=focus_cols_llm,
                                        theta=theta,
@@ -2279,20 +2278,25 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
             best, best_score = loc, loc_score
 
     # ── Phase D: PR + ES — θ controls execution order ───────────────────
+    print(f'  [v23-timing] Phase C done in {time.perf_counter()-_t_start:.2f}s')
     phase_order = theta.get("phase_order", "PR_then_ES")
+    _d_sub_budget = 3.0
+    _d_start = time.perf_counter()
 
     def _run_pr():
         if len(candidates) < 2 or time.perf_counter() >= deadline:
             return None, -np.inf
+        _pr_dl = min(deadline, time.perf_counter() + _d_sub_budget)
         PR, PR_score = _path_relink(candidates[0][0], candidates[1][0], P, v,
-                                     deadline, theta=theta)
+                                     _pr_dl, theta=theta)
         return PR, PR_score
 
     def _run_es():
         if len(candidates) < 4 or time.perf_counter() >= deadline:
             return None, -np.inf
+        _es_dl = min(deadline, time.perf_counter() + _d_sub_budget)
         ES, ES_score = _es_evolve(P, v, [c[0] for c in candidates],
-                                   deadline, rng, theta=theta)
+                                   _es_dl, rng, theta=theta)
         return ES, ES_score
 
     if phase_order == "ES_then_PR":
@@ -2322,6 +2326,7 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
         best_score = _destroyed_value(best, P, v)
     rounds.append({"round": len(rounds) + 1, "phase": "final_selection",
                    "score": round(best_score, 2), "delta_vs_best": 0.0})
+    print(f'  [v23-timing] Phase D+END total={time.perf_counter()-_t_start:.2f}s')
     return best, best_score, rounds
 
 

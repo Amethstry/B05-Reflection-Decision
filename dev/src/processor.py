@@ -1538,6 +1538,85 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
 
 
 # ──────────────────────────────────────────────────────────────────────
+# ★ v25.4 Bridge Layer — 规则引擎 + 翻译层 (普适性! 任意大模型都能用)
+# ──────────────────────────────────────────────────────────────────────
+# v25.3 问题: 直接让 LLM 输出 mobius_action.directive → 太脆
+#   - 小模型 (7B / turbo) 看不懂 6 种指令 → 瞎输出或忽略
+#   - prompt 塞了 60+ 行拓扑说明 → token 浪费, schema 膨胀
+#   - fake LLM 完全不返回 → 双映射等于没加
+#
+# v25.4 Bridge Layer:
+#   1) LLM 显式给了 directive → 规则校验合理性 (大模型聪明的时候信任)
+#   2) LLM 没给 or 校验失败 → 规则引擎兜底 (任何模型都能跑!)
+#   3) LLM 不用学指令 → prompt 砍 40 行, schema 字段可不填
+#
+# 优先级: LLM 显式 (校验过) > 规则引擎 > None (让 tabu 自己触发)
+
+_VALID_DIRECTIVES = {"sweep_front", "sweep_back", "bisect_open",
+                     "orbit_shift", "focus_gate", "null"}
+
+
+def _validate_directive(action, tabu_state):
+    """校验 LLM 显式输出的 directive 是否合理. 不合理 → 规则引擎接管."""
+    d = action.get("directive", "null")
+    if d not in _VALID_DIRECTIVES:
+        return False
+    if d == "null":
+        return False  # null 等于没给 → 让规则引擎决定
+    cuts = tabu_state.get("cut_budget_left", 0)
+    if d == "bisect_open" and cuts <= 0:
+        return False  # 没预算还想剪 → 不合理
+    return True
+
+
+def _mobius_bridge(tabu_state, llm_advice, rows=400):
+    """
+    规则引擎 + LLM 翻译层. 产出传给 _tabu_search 的 mobius_action.
+
+    Args:
+        tabu_state: dict from previous _tabu_search mobius_meta
+                   {moebius_loops, orbit_no_gain, cut_budget_left, ...}
+        llm_advice: LLM 输出的高层建议
+                   可能含 mobius_action (显式) + ruin_fraction + focus_targets
+        rows: tabu 行数 (用于 phase_offset 缩放)
+
+    Returns:
+        mobius_action dict or None (让 tabu 自己触发 stall 扫描)
+    """
+    orbit = int(tabu_state.get("orbit_no_gain", 0))
+    cuts  = int(tabu_state.get("cut_budget_left", 0))
+
+    # ── 1) LLM 显式 directive (校验过) → 信任 ──
+    explicit = llm_advice.get("mobius_action") if isinstance(llm_advice, dict) else None
+    if explicit and _validate_directive(explicit, tabu_state):
+        return explicit  # qwen3.8-27b / qwen-plus 这种大模型给的指令可信
+
+    # ── 2) 规则引擎兜底 (任何模型都能跑!) ──
+    # orbit ≥ 2 = 绕多圈无增益 = fundamental group 告诉你"卡在 basin 里了"
+    if orbit >= 2 and cuts > 0:
+        # 绕多圈 + 有剪开预算 → 强制二分剪开打破 basin!
+        return {"directive": "bisect_open", "bisect_depth": 1}
+    elif orbit >= 4:
+        # 严重停滞 (≥4 圈) → 翻面扫 + 换相位
+        return {"directive": "sweep_back"}
+    elif orbit >= 2 and cuts == 0:
+        # 预算光了 → 换相位跳开当前 basin
+        return {"directive": "orbit_shift", "phase_offset": rows // 3}
+
+    # ── 3) orbit < 2 + LLM 建议温和 → 锁定子环精修 ──
+    if isinstance(llm_advice, dict):
+        ruin = float(llm_advice.get("ruin_fraction", 0.15) or 0.15)
+        foci = llm_advice.get("focus_targets", [])
+        if ruin < 0.12 and isinstance(foci, list) and len(foci) >= 3:
+            foci_int = [int(t) for t in foci if isinstance(t, (int, float))][:10]
+            if len(foci_int) >= 3:
+                return {"directive": "focus_gate", "subring_focus": foci_int}
+
+    # ── 4) 默认 None: 让 tabu 自己在 stall==midpoint 时触发扫描 ──
+    return None
+
+
+# ──────────────────────────────────────────────────────────────────────
 # Construction (GRASP) and perturbation (LNS ruin-&-recreate)
 # ──────────────────────────────────────────────────────────────────────
 
@@ -1899,37 +1978,15 @@ _REFLECT_INSTRUCTIONS = (
     "   strategy='grasp_restart' → 全新 GRASP 起点\n"
     "   strategy='keep_current' → 不重启, 当前解已经够好\n\n"
     "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    "★★ v25.3 双映射：你的思考 = 莫比乌斯环上的拓扑决策 ★★\n"
+    "★★ v25.4 Bridge Layer — 拓扑操作已自动化, 你只需高层决策 ★★\n"
     "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
-    "优化器内部的禁忌搜索跑在**莫比乌斯超环**上 —— 一个单侧的拓扑空间:\n"
-    "  - 环上每个点 = 一个行子集（BRGC Gray 序）\n"
-    "  - 绕整圈回到同一行但视角翻面（单侧性!）\n"
-    "  - 二分剪开 → 2×相套子环 → 分形搜索\n"
-    "  - 拓扑状态: moebius_loops(翻面次数), orbit_no_gain(绕圈无增),\n"
-    "              cut_budget(剩余剪开次数 0-2)\n\n"
-    "★ 你可以直接输出 mobius_action 字段来**强制控制拓扑操作**:\n\n"
-    "  directive 含义 (直接对应 tabu 内部扫描):\n"
-    "  ┌───────────────┬──────────────────────────────────────────────┐\n"
-    "  │ sweep_front   │ 正面 1-opt Gray 序扫描 (绕一圈)              │\n"
-    "  │ sweep_back    │ 反面 greedy 一行精修 (翻面扫描)               │\n"
-    "  │ bisect_open   │ 二分剪开莫比乌斯带 → 2×相套子环独立优化        │\n"
-    "  │ orbit_shift   │ 换相位切入 — 跳 1/3 环再开始扫描              │\n"
-    "  │ focus_gate    │ 锁定 subring_focus 里的行做子环精修            │\n"
-    "  │ null          │ 不干涉拓扑, 让 tabu 自己触发                  │\n"
-    "  └───────────────┴──────────────────────────────────────────────┘\n\n"
-    "★ 拓扑诊断驱动的 directive 选择规则:\n"
-    "  - orbit_no_gain ≥ 2 + cut_budget > 0 → bisect_open, depth=1~2\n"
-    "    (绕多圈无增益 + 还有剪开预算 → 强制剪开!)\n"
-    "  - orbit_no_gain ≥ 2 + cut_budget = 0 → sweep_back + orbit_shift\n"
-    "    (预算用光了 → 换相位 + 翻面重扫)\n"
-    "  - orbit_no_gain < 2 + destroy_rate 低 → focus_gate + subring_focus\n"
-    "    (还有剪开预算 → 锁定 underserved targets 做精修)\n"
-    "  - 其他情况 → null (让 tabu 自己在 stall=midpoint 时触发)\n\n"
-    "phase_offset: 切入相位偏移 (-rows/2 ~ +rows/2)\n"
-    "bisect_depth: 剪开深度 1~3 (每次剪开会再分 2^depth 个相套子环)\n"
-    "subring_focus: 行索引数组 (focus_gate 时用)\n\n"
-    "★ 这是**双映射绑定**: 你输出的每个 directive 直接执行成莫比乌斯环上的\n"
-    "一次拓扑操作! tabu 跑完后 orbit_no_gain/cut_budget 会更新, 下一轮给你看.\n"
+    "优化器内部跑在**莫比乌斯超环**上 —— 单侧拓扑空间 (Gray 序绕一圈翻面).\n"
+    "系统自带规则引擎自动处理拓扑操作: 绕多圈无增益+有预算 → 强制二分剪开;\n"
+    "预算光了 → 换相位重扫; 温和建议 → 锁定子环精修. 你不用管这些!\n\n"
+    "如果你想**显式覆盖**规则 (可选), 可填 mobius_action 字段:\n"
+    "  directive ∈ {bisect_open, sweep_back, orbit_shift, focus_gate, sweep_front}\n"
+    "  系统会校验合理性再执行. 不填或填 null → 规则引擎自动处理.\n"
+    "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n"
 )
 
 # ──────────────────────────────────────────────────────────────────────
@@ -2817,16 +2874,17 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                                         grad_top_hint=grad_top_hint)
             start_tag = "llm_guided"
 
-        # ── tabu polish (0.8s) — ★ v25.3 双映射: 把 LLM mobius_action 直接传给 tabu! ──
+        # ── tabu polish (0.8s) — ★ v25.4 Bridge Layer: 规则引擎 + LLM 翻译 ──
         sub_dl = min(deadline, time.perf_counter() + 0.8)
-        # ★ 双映射: LLM 的 mobius_action → tabu 内部强制执行拓扑操作
-        _llm_mobius = advice.get("mobius_action") if advice else None
-        # 如果 LLM 显式说 null → 等于不传 (让 tabu 自己触发)
-        if _llm_mobius and _llm_mobius.get("directive") == "null":
-            _llm_mobius = None
+        # ★ Bridge Layer: LLM 显式 directive (校验过) > 规则引擎兜底 > None
+        _bridge_action = _mobius_bridge(
+            last_mobius or {"orbit_no_gain": 0, "cut_budget_left": 0},
+            advice,
+            rows=P.shape[0],
+        )
         loc, loc_score, mobius_meta = _tabu_search(start, P, v, sub_dl,
                                                     theta=None, gating=None,
-                                                    mobius_action=_llm_mobius)
+                                                    mobius_action=_bridge_action)
         candidates = _add_candidate(candidates, loc, loc_score)
 
         # ── ALNS weight update (only for ALNS starts) ──

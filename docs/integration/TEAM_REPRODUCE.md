@@ -127,3 +127,29 @@ python3 tests/check_submission.py --help
 代码包只包含 `Dockerfile`、`run.sh`、`requirements.txt`、`src/`，不要提交 `tests/`、`tmp/`、`.env`、`.env.local`。当前正式代码包 SHA-256：
 
 `47c8b1cbc5a1170e8fff35e7a6d166ba8fa74f25829cc351e157f3c5b8cae0e7`
+
+## 10. 协作闭环（邓同学迭代用）
+
+不要直接往集成分支推。按下面流程：
+
+```bash
+git checkout task/gradA-processor-integration-20261202
+git pull
+git checkout -b task/deng-algorithm-v1.1
+# 修改 processor.py / llm_client.py 等
+git add dev/src dev/tests
+git commit -m "perf: describe the algorithm change"
+git push -u origin task/deng-algorithm-v1.1
+```
+
+然后在 GitHub 上向 `task/gradA-processor-integration-20261202` 提 PR，或在群里发分支名。
+
+每次 PR 请附：
+
+- 改动文件与算法动机；
+- 66 项回归结果；
+- fake 10 场景的 P1/P2/耗时；
+- 如跑真实模型，注明模型、请求次数、输出 Token 上限和 P1/P2；
+- 是否改变输出格式/接口。
+
+队长复核后再合入集成分支，更新版本号，重新构建代码包；平台提交仍由队长确认。官方自测数据和 `.env` 不进入仓库。

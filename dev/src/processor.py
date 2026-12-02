@@ -2249,13 +2249,18 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     print(f'  [v23-timing] Phase B done in {time.perf_counter()-_t_start:.2f}s')
     # v10: 每 3 轮 tabu，1 轮带门控（LLM 训练的 w/b），2 轮无门控快搜。
     # 这样既利用了门控引导收益，又不浪费每 tabu 迭代的 overhead。
+    # ★ v23: 子预算自适应 — 预算紧 (<15s) 时不分子预算, 让 early stop 自然生效
+    # 预算松 (>=15s) 时分子预算防止 while<deadline + tabu(deadline) 吃掉所有时间
+    _rem_total = deadline - time.perf_counter()
+    _use_sub = _rem_total >= 15.0
     _c_count = 0
-    _c_sub_budget = 0.8
-    _c_max_rounds = 15
+    _c_sub_budget = 0.8 if _use_sub else max(1.0, _rem_total * 0.15)
+    _c_max_rounds = 15 if _use_sub else 9999
     _c_start = time.perf_counter()
+    _c_time_limit = 15.0 if _use_sub else 9999.0
     while (time.perf_counter() < deadline
            and _c_count < _c_max_rounds
-           and (time.perf_counter() - _c_start) < 15.0):
+           and (time.perf_counter() - _c_start) < _c_time_limit):
         _c_dl = min(deadline, time.perf_counter() + _c_sub_budget)
         explore_w = theta.get("explore_weight", 0.5)
         frac_mean = theta.get("ruin_frac_mean", 0.08)
@@ -2280,7 +2285,8 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     # ── Phase D: PR + ES — θ controls execution order ───────────────────
     print(f'  [v23-timing] Phase C done in {time.perf_counter()-_t_start:.2f}s')
     phase_order = theta.get("phase_order", "PR_then_ES")
-    _d_sub_budget = 3.0
+    _d_rem = deadline - time.perf_counter()
+    _d_sub_budget = min(3.0, max(0.8, _d_rem * 0.4))
     _d_start = time.perf_counter()
 
     def _run_pr():

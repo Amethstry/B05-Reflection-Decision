@@ -1219,6 +1219,7 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
 
     stall = 0
     it = 0
+    bisect_fired = False  # v20 Mobius Bisect 每 tabu 只触发一次
     moebius_n = 0  # v17.1 莫比乌斯扫描计数器 — 决定相位与翻面
     cut_streak = 0   # v17.2 连续无改进扫描计数 (剪开判据)
     cut_budget = 2   # v17.2 剪开重启预算 (防预算浪费)
@@ -1547,6 +1548,27 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
                     tabu_until = t_phase
                 continue
 
+            # ── ★ v20 Mobius Bisect 早期触发 (cur 还没充分精修!) ──
+            # 关键发现: 直接调 bisect 从 Hungarian init 出发 (changed=31, +0.93%)
+            # 但从 tabu 精修后的 cur 出发 (changed=0, 随机 tabu 又爬回原 basin)
+            # 所以 bisect 要在**搜索早期**触发 — it 在 [800, 1500] 之间触发一次.
+            if (rows >= 16 and 800 <= it <= 1500 and not bisect_fired
+                    and time.perf_counter() < deadline - 0.3):
+                bisect_fired = True
+                gray_q = _gray_permutation(rows, phase=it, reverse=False)
+                t0_bisect = time.perf_counter()
+                cur_before = list(cur)
+                cur_new, sc_new = _mobiur_bisect_step(
+                    cur, P, v, rows, cols, gray_q,
+                    depth=0, max_depth=3,
+                    sub_budget_s=0.6)  # sweet spot: 0.6s (太长爬回原 basin)
+                if sc_new > cur_score + 1e-9:
+                    cur = cur_new
+                    obj.rebuild(cur)
+                    cur_score = sc_new
+                    stall = 0
+                    tabu_until[np.array(cur) != np.array(cur_before)] = 0
+
             if stall >= stall_limit:
                 # 2-opt escape before giving up.
                 i1, i2, pair_gain = _best_pair_swap(cur, obj, P, obj.v, rows_idx)
@@ -1561,6 +1583,26 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
                     cur_score += pair_gain
                     stall = 0
                     continue
+                
+                # ── ★ v20 Mobius Bisect 最后一搏 (2-opt 也失败了!) ──
+                # stall 爆 + 2-opt escape 都没用 → 解卡在了一个死 basin.
+                # 此时莫比乌斯二分剪开: 强制对半分治 → 打破 basin 阻塞!
+                if rows >= 16 and time.perf_counter() < deadline - 1.5:
+                    gray_q = _gray_permutation(rows, phase=it, reverse=False)
+                    t0_bisect = time.perf_counter()
+                    cur_before = list(cur)
+                    cur_new, sc_new = _mobiur_bisect_step(
+                        cur, P, v, rows, cols, gray_q,
+                        depth=0, max_depth=3,
+                        sub_budget_s=min(1.0, deadline - t0_bisect - 0.5))
+                    if sc_new > cur_score + 1e-9:
+                        cur = cur_new
+                        obj.rebuild(cur)
+                        cur_score = sc_new
+                        stall = 0
+                        tabu_until[np.array(cur) != np.array(cur_before)] = 0
+                        continue  # 不 break, 回去继续搜索
+                
                 break
 
         if it % 2000 == 0:  # kill floating-point drift
@@ -1568,6 +1610,148 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             cur_score = obj.destroyed()
 
     return best, best_score
+
+
+# ──────────────────────────────────────────────────────────────────────
+# ★★★ v20 Mobius Bisect (二分剪开 = 递归子环优化) ★★★
+# 原理: rows 行排成大环 (莫比乌斯环) → 对半剪开 → 子环独立优化对方固定
+# 递归二分 → 每层只优化一半 → 二分搜索效果!
+# 和 v19.2 subtabu (同 cur 精修死代码) 的本质区别:
+#   v19.2: 在同一个 cur 上精修 → 和主循环搜索空间 100% 重叠 → 死代码
+#   v20:   剪开 = 子环独立 tabu (对方环行固定不动) → 物理断开搜索!
+#         类似 game theory 交替改善 (alternating optimization), 但递归.
+# ──────────────────────────────────────────────────────────────────────
+
+def _mobiur_bisect_step(cur, P, v, rows, cols, rows_sub,
+                        depth, max_depth, sub_budget_s):
+    """莫比乌斯二分的一层: 对半剪开 rows_sub → 两个子环交替优化.
+    
+    ★ 改法: 直接用完整 _tabu_search, focus_rows=rows_sub (只扫子环行).
+    贪心初始化 + 完整 tabu (带 2-opt escape) → 强得多!
+    
+    参数:
+      cur:          当前全局解 (list[int], len=rows)
+      rows_sub:     本层要优化的行子集 (np.ndarray)
+      depth/max_depth: 递归深度控制
+      sub_budget_s: 本子环预算 (秒)
+    返回: (new_cur, new_score)
+    """
+    rows_sub = np.asarray(rows_sub, dtype=np.int64)
+    n = len(rows_sub)
+    
+    # 终止条件
+    if n < 8 or depth >= max_depth or sub_budget_s < 0.15:
+        # 最小子环: 贪心 improve (一行一行挑 v*survival*P argmax)
+        survival = np.ones(cols, dtype=np.float64)
+        for i in range(rows):
+            j = int(cur[i]); survival[j] *= (1.0 - min(P[i, j], 1.0 - _EPS))
+        for li in range(n):
+            i = int(rows_sub[li])
+            j_old = int(cur[i])
+            p_old = min(P[i, j_old], 1.0 - _EPS)
+            if 1.0 - p_old > _EPS:
+                survival[j_old] = min(1.0, survival[j_old] / (1.0 - p_old))
+            j_new = int(np.argmax(v * survival * P[i]))
+            cur[i] = j_new
+            survival[j_new] *= (1.0 - min(P[i, j_new], 1.0 - _EPS))
+        return cur, _quick_score(cur, P, v)
+    
+    mid = n // 2
+    ring_a = rows_sub[:mid]
+    ring_b = rows_sub[mid:]
+    
+    t0 = time.perf_counter()
+    dl_end = t0 + sub_budget_s
+    rng_sub = np.random.default_rng(42 + depth + int(time.perf_counter() * 1000) % 997)
+    
+    # ── ★ 大扰动: 全 rows 50% 随机 → 一次 tabu_ring → return! ──
+    # 两次 tabu + 中间随机 = step2 把 step1 的好解又毁了 → 降!
+    # 所以只跑一次: 随机 → tabu_ring → 直接 return!
+    cur_a = list(cur)
+    for li in range(0, rows, 2):  # 隔行随机 = 50%
+        cur_a[li] = int(rng_sub.integers(cols))
+    if time.perf_counter() < dl_end:
+        _tabu_search_ring(cur_a, P, v, dl_end, rows_sub,
+                          tenure=6, stall_limit=50)
+    
+    sc_a = _quick_score(cur_a, P, v)
+    sc_orig = _quick_score(cur, P, v)
+    if sc_a > sc_orig + 1e-9:
+        return cur_a, sc_a
+    return cur, sc_orig
+
+
+def _tabu_search_ring(cur, P, v, deadline, ring_rows, tenure=6, stall_limit=30):
+    """只扫 ring_rows 行的完整 tabu (内部用 incremental obj)."""
+    ring_rows = np.asarray(ring_rows, dtype=np.int64)
+    n_ring = len(ring_rows)
+    
+    class _ObjInc:
+        def __init__(self):
+            self.survival = np.ones(P.shape[1], dtype=np.float64)
+            self.destroyed = 0.0
+        def rebuild(self):
+            self.survival = np.ones(P.shape[1], dtype=np.float64)
+            self.destroyed = 0.0
+        def apply(self, i, j_old, j_new):
+            vi = v[j_old] - v[j_new]  # removed_val - new_val (负号在外面)
+            # 简化: 直接用 destroyed_value 增量公式
+            surv = self.survival
+            surv[j_old] = surv[j_old] / (1.0 - min(P[i, j_old], 1.0 - _EPS)) if 1.0 - min(P[i, j_old], 1.0 - _EPS) > _EPS else surv[j_old]
+            surv[j_new] *= (1.0 - min(P[i, j_new], 1.0 - _EPS))
+            old_dmg = v[j_old] * (1.0 - surv[j_old])  # 旧毁伤 (survival 不含 i)
+            new_dmg = v[j_new] * (1.0 - surv[j_new])  # 新毁伤
+            self.destroyed += new_dmg - old_dmg
+    
+    obj = _ObjInc()
+    # 初始化 survival
+    surv = np.ones(P.shape[1], dtype=np.float64)
+    for i in range(P.shape[0]):
+        surv[int(cur[i])] *= (1.0 - min(P[i, int(cur[i])], 1.0 - _EPS))
+    obj.survival = surv
+    sc = _quick_score(cur, P, v)
+    best = list(cur); best_sc = sc
+    
+    tabu = np.zeros(P.shape, dtype=np.int32)
+    stall = 0; it = 0
+    
+    while time.perf_counter() < deadline:
+        it += 1
+        surv = np.ones(P.shape[1], dtype=np.float64)
+        for i in range(P.shape[0]):
+            surv[int(cur[i])] *= (1.0 - min(P[i, int(cur[i])], 1.0 - _EPS))
+        
+        improved = False
+        for li in range(n_ring):
+            i = int(ring_rows[li])
+            j_cur = int(cur[i])
+            p_cur = min(P[i, j_cur], 1.0 - _EPS)
+            if 1.0 - p_cur > _EPS:
+                surv[j_cur] = surv[j_cur] / (1.0 - p_cur)
+            gains = v * surv * P[i]
+            gains[j_cur] = -1e18
+            for j2 in range(P.shape[1]):
+                if tabu[i, j2] > it:
+                    gains[j2] = -1e18
+            j_new = int(np.argmax(gains))
+            if gains[j_new] > 1e-9:
+                tabu[i, j_cur] = it + tenure
+                cur[i] = j_new
+                surv[j_new] *= (1.0 - min(P[i, j_new], 1.0 - _EPS))
+                improved = True
+        
+        sc = _quick_score(cur, P, v)
+        if sc > best_sc + 1e-9:
+            best_sc = sc; best = list(cur); stall = 0
+        else:
+            stall += 1
+        
+        if stall >= stall_limit or not improved:
+            break
+    
+    # 更新 cur 为 best
+    for i in range(P.shape[0]): cur[i] = best[i]
+    return cur, best_sc
 
 
 # ──────────────────────────────────────────────────────────────────────

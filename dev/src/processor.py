@@ -1447,6 +1447,48 @@ def _ruin_recreate(cur, P, v, rng, frac=0.05):
     return out
 
 
+def _three_cycle_improve(result, P, v, deadline, seed=20261204, max_samples=4000):
+    """Sample 3-cycles and apply the best improving one.
+
+    A 3-cycle rotates targets among three rows: i→cur[j], j→cur[k], k→cur[i].
+    It is a larger escape move than a 2-opt swap.  This prototype is deliberately
+    standalone; the caller decides whether to spend part of the search budget.
+    """
+    rows, cols = P.shape
+    rng = np.random.default_rng(seed)
+    cur = list(result)
+    obj = _IncrementalObjective(P, v, cur)
+    best_score = _destroyed_value(cur, P, v)
+
+    while time.perf_counter() < deadline:
+        best_move = None
+        best_value = best_score
+        for _ in range(max_samples):
+            i, j, k = (int(x) for x in rng.choice(rows, 3, replace=False))
+            a, b, c = cur[i], cur[j], cur[k]
+            if len({a, b, c}) < 3:
+                continue
+            saved = obj.survival.copy()
+            obj.apply(i, a, b)
+            obj.apply(j, b, c)
+            obj.apply(k, c, a)
+            value = float(np.dot(v, 1.0 - obj.survival))
+            obj.survival = saved
+            if value > best_value + 1e-12:
+                best_value = value
+                best_move = (i, j, k, a, b, c)
+        if best_move is None:
+            break
+        i, j, k, a, b, c = best_move
+        obj.apply(i, a, b)
+        obj.apply(j, b, c)
+        obj.apply(k, c, a)
+        cur[i], cur[j], cur[k] = b, c, a
+        obj.rebuild(cur)
+        best_score = _destroyed_value(cur, P, v)
+    return cur, best_score
+
+
 def _ils(P, v, init, time_budget, seed=20261201):
     rng = np.random.default_rng(seed)
     deadline = time.perf_counter() + time_budget

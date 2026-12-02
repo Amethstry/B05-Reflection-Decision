@@ -2252,6 +2252,63 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                    "gating_available": gating.to_dict(),
                    "n_candidates": len(candidates)})
 
+    # ── Phase A.5: ★ Path-Relinking (elite ↔ elite) ────────────────────────
+    # 论文: Martí et al. 2006 "Multi-start Methods for Combinatorial Optimization",
+    #       Resende et al. 2023 "20 Years of GRASP with Path Relinking"
+    # 精英解之间的路径可能穿过单个起点 tabu 看不到的 basin 缝隙!
+    # 原理: 翻几行向另一个 elite 靠近 → 中途 tabu 精修 → 更优解.
+    if (len(candidates) >= 2
+            and time.perf_counter() < deadline - 2.0):
+        # 取 top-3 elite solutions
+        top_elite = sorted(candidates, key=lambda x: x[1], reverse=True)[:3]
+        n_elite = len(top_elite)
+        relink_deadline = min(deadline - 1.0,
+                              time.perf_counter() + (deadline - time.perf_counter()) * 0.10)
+        pr_hits = 0
+
+        for ei in range(n_elite):
+            for ej in range(n_elite):
+                if ei == ej: continue
+                if time.perf_counter() >= relink_deadline: break
+                src, src_sc = top_elite[ei]
+                tgt, tgt_sc = top_elite[ej]
+                if abs(src_sc - tgt_sc) < 1e-9: continue  # 相同跳过
+
+                # 找不同的行 (翻向 target)
+                diff_rows = [i for i in range(rows) if src[i] != tgt[i]]
+                if len(diff_rows) < 2: continue
+
+                cur = list(src)
+                # 每次翻 20% 差异行 → 每段 ~4 步
+                step_size = max(2, len(diff_rows) // 5)
+                rng_pr = np.random.default_rng(ei * 100 + ej + 42)
+
+                for step_start in range(0, len(diff_rows), step_size):
+                    if time.perf_counter() >= relink_deadline: break
+                    chunk = diff_rows[step_start:step_start + step_size]
+                    # 翻向 target
+                    for i in chunk:
+                        cur[i] = tgt[i]
+                    # tabu 精修几秒
+                    if time.perf_counter() < relink_deadline - 0.1:
+                        pr_best, pr_sc = _tabu_search(
+                            cur, P, v,
+                            min(time.perf_counter() + 0.8, relink_deadline),
+                            tenure=6, stall_limit=40, max_iter=80)
+                        candidates = _add_candidate(candidates, pr_best, pr_sc)
+                        if pr_sc > best_score + 1e-9:
+                            best_score = pr_sc
+                            best = pr_best
+                            pr_hits += 1
+                # 更新 elite 列表 (可能有新 top)
+                top_elite = sorted(candidates, key=lambda x: x[1], reverse=True)[:3]
+
+        rounds.append({"round": 1, "phase": "A5_path_relinking",
+                       "score": round(best_score, 2),
+                       "delta_vs_best": round(best_score - hun_score, 2),
+                       "pr_elite_pairs": n_elite * (n_elite - 1),
+                       "pr_improvements": pr_hits})
+
     # LLM pruning hints
     focus_rows_llm: list[int] | None = None
     focus_cols_llm: list[int] | None = None

@@ -21,7 +21,7 @@
 
 - 正式命名：`tmp/integration_processor_20261202_1027/submission_final_v11/知行智策队_代码_v1.1.zip`
 - 大小：65,683 bytes
-- SHA-256：`8565dd4d2d5ff6e69a7054700172b7acf4fd9daee41415985e12d4c4c785a80e`
+- SHA-256：`13207ced40a8ff23d0403a6b4b08e73c3a69d3589fb27f802e9c69e7540b6cbe`
 - `check_submission.check_code`：**0 个问题**
 - 根目录：`Dockerfile`、`run.sh`、`requirements.txt`、`README.md`、`.dockerignore`
 - 源码：`src/` 下 8 个模块，含 `processor.py`

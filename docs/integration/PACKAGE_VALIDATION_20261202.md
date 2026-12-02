@@ -1,7 +1,7 @@
 # 代码包提交前验证（2026-12-02）
 
 对象：`知行智策队_代码_v1.1.zip`  
-SHA-256：`8565dd4d2d5ff6e69a7054700172b7acf4fd9daee41415985e12d4c4c785a80e`
+SHA-256：`13207ced40a8ff23d0403a6b4b08e73c3a69d3589fb27f802e9c69e7540b6cbe`
 
 ## 1. 包内容
 
@@ -73,7 +73,7 @@ docker run --rm --network none \
 - 66 项回归通过。
 - 10 个官方场景 × 双模式 fake：20 份输出全部在 `1..N`，日志逐个场景 `Published`。
 - 干净目录重新构建 `v1.1` 成功，单场景 fake 输出两份 1-based 结果。
-- v1.1 SHA-256：`8565dd4d2d5ff6e69a7054700172b7acf4fd9daee41415985e12d4c4c785a80e`
+- v1.1 SHA-256：`13207ced40a8ff23d0403a6b4b08e73c3a69d3589fb27f802e9c69e7540b6cbe`
 
 ## 7. 结论
 

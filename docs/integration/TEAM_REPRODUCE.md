@@ -126,7 +126,7 @@ python3 tests/check_submission.py --help
 
 代码包只包含 `Dockerfile`、`run.sh`、`requirements.txt`、`src/`，不要提交 `tests/`、`tmp/`、`.env`、`.env.local`。当前正式代码包 SHA-256：
 
-`8565dd4d2d5ff6e69a7054700172b7acf4fd9daee41415985e12d4c4c785a80e`
+`13207ced40a8ff23d0403a6b4b08e73c3a69d3589fb27f802e9c69e7540b6cbe`
 
 ## 10. 协作闭环（邓同学迭代用）
 

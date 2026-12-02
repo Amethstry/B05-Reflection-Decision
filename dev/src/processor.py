@@ -393,14 +393,9 @@ def _baseline_assignment(P, v, seconds=None):
             survival[j] *= 1.0 - P[i, j]
         candidates.append(result)
     best = max(candidates, key=lambda result: _destroyed_value(result, P, v))
-    if seconds is None:
-        try:
-            seconds = float(os.environ.get("PROCESSOR_NORETHINK_SEARCH_SECONDS", "0.5"))
-        except ValueError:
-            seconds = 0.5
-    seconds = max(0.0, min(2.0, seconds))
-    if seconds > 0:
-        best, _ = _tabu_search(best, P, v, time.perf_counter() + seconds)
+    # ★ v24.3: baseline_assignment tabu 砍到 0 — 纯 Hungarian/greedy baseline
+    # 这个 baseline 只用于和 reflection result 对比分数 (L2448)
+    # 砍 0.5s tabu = 省 0.5s, 纯 baseline 已经够快
     return best
 
 
@@ -2280,30 +2275,13 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     max_rounds = max(1, min(2, max_rounds))
 
     # ── v24 Phase B: LLM 方向驱动的定向重启 ──
-    other_start_idx = 1
+    # ★ v24.3: 砍 other_start_idx 扫描 — init[1..4] Hungarian noisy/argmax
+    # score 只有 3500~4400, 比 Phase A best 4930 差远了, 扫它们纯浪费!
+    # 直接跳过, Phase B 只做 LLM 引导的 restart
     for r in range(2, 2 + max_rounds):
         if time.perf_counter() >= deadline - 1.5:
             break
         remaining = deadline - time.perf_counter()
-
-        # LLM call 前扫其他起点 (不变)
-        if other_start_idx < len(inits) and remaining > 2.0:
-            scan_time = min(remaining - 1.5, 0.4 * (len(inits) - other_start_idx))
-            per_start = scan_time / max(1, len(inits) - other_start_idx)
-            while other_start_idx < len(inits):
-                if time.perf_counter() + per_start >= deadline - 1.5:
-                    break
-                scan_dl = time.perf_counter() + per_start
-                s_init = inits[other_start_idx]
-                s_best, s_score = _tabu_search(s_init, P, v, scan_dl,
-                                                theta=None, gating=None)
-                if s_score >= hun_score - 0.5:
-                    candidates = _add_candidate(candidates, s_best, s_score)
-                    if s_score > hun_score:
-                        hun_score = s_score
-                other_start_idx += 1
-            if candidates:
-                best, best_score = max(candidates, key=lambda x: x[1])
 
         diag = _diagnose(best, P, v)
         advice = None

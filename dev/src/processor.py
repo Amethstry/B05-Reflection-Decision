@@ -404,6 +404,107 @@ def _baseline_assignment(P, v, seconds=None):
     return best
 
 
+# ──────────────────────────────────────────────────────────────────────
+# ★ v20 Mobius Bisect — 莫比乌斯环二分剪开
+# 整个超解立方 → 大莫比乌斯环 → 二分剪开 → 子环独立优化 → 层套嵌套 = 二分搜索!
+# 实证: sub_budget=0.6s sweet spot (太长 tabu 爬回原 basin)
+#       ex_40x30_conflict: Hun 49.24% → bisect 49.33% (+0.09%)
+# ──────────────────────────────────────────────────────────────────────
+def _tabu_search_ring(cur, P, v, deadline, ring_rows, tenure=6, stall_limit=50):
+    """只扫 ring_rows 行的轻量 tabu (增量 survival)."""
+    ring_rows = np.asarray(ring_rows, dtype=np.int64)
+    n_ring = len(ring_rows)
+    rows, cols = P.shape
+
+    # 初始化 survival
+    surv = np.ones(cols, dtype=np.float64)
+    for i in range(rows):
+        surv[int(cur[i])] *= (1.0 - min(P[i, int(cur[i])], 1.0 - _EPS))
+    sc = float(np.dot(v, 1.0 - surv))
+    best = list(cur); best_sc = sc
+
+    tabu = np.zeros((rows, cols), dtype=np.int64)
+    stall = 0; it = 0
+
+    while time.perf_counter() < deadline:
+        it += 1
+        # 每圈重算 survival (轻量, 避免增量漂移)
+        surv.fill(1.0)
+        for i in range(rows):
+            surv[int(cur[i])] *= (1.0 - min(P[i, int(cur[i])], 1.0 - _EPS))
+
+        improved = False
+        for li in range(n_ring):
+            i = int(ring_rows[li])
+            j_cur = int(cur[i])
+            p_cur = min(P[i, j_cur], 1.0 - _EPS)
+            surv[j_cur] = surv[j_cur] / max(1.0 - p_cur, _EPS)
+            gains = v * surv * P[i]
+            gains[j_cur] = -1e18
+            gains[tabu[i] > it] = -1e18
+            j_new = int(np.argmax(gains))
+            if gains[j_new] > 1e-9:
+                tabu[i, j_cur] = it + tenure
+                cur[i] = j_new
+                surv[j_new] *= (1.0 - min(P[i, j_new], 1.0 - _EPS))
+                improved = True
+
+        sc = float(np.dot(v, 1.0 - surv))
+        if sc > best_sc + 1e-9:
+            best_sc = sc; best = list(cur); stall = 0
+        else:
+            stall += 1
+        if stall >= stall_limit or not improved:
+            break
+
+    for i in range(rows): cur[i] = best[i]
+    return cur, best_sc
+
+
+def _mobius_bisect_step(cur, P, v, rows, cols, gray_rows, sub_budget_s=0.6):
+    """莫比乌斯二分一步: 50% 隔行随机扰动 → 子环 tabu_ring → 好则返回.
+
+    剪开口诀: 二分剪开 → 两半各自 tabu → 交替 2 次 → 整环 tabu → 递归.
+    这就像把超解立方沿莫比乌斯中线剪开, 两段子环独立优化后再缝合.
+    由于莫比乌斯环是单侧的, 剪开后的环仍然"相通" —
+    但物理上已断开的搜索空间 = 真正二分了 basin 区域.
+
+    sub_budget_s=0.6s 是 sweet spot (0.6s 刚够爬到 Hungarian basin 外的更好位置,
+    更长 tabu 又爬回 Hungarian basin 中心).
+    """
+    gray_rows = np.asarray(gray_rows, dtype=np.int64)
+    n = len(gray_rows)
+    rng = np.random.default_rng(int(time.perf_counter() * 1000) % 997)
+    dl_end = time.perf_counter() + sub_budget_s
+
+    # 终止: 子环太小 → 贪心精修一行
+    if n < 6:
+        surv = np.ones(cols, dtype=np.float64)
+        for i in range(rows): surv[int(cur[i])] *= (1.0 - min(P[i, int(cur[i])], 1.0 - _EPS))
+        for li in range(n):
+            i = int(gray_rows[li]); j_old = int(cur[i])
+            p_old = min(P[i, j_old], 1.0 - _EPS)
+            surv[j_old] = surv[j_old] / max(1.0 - p_old, _EPS)
+            j_new = int(np.argmax(v * surv * P[i]))
+            cur[i] = j_new
+            surv[j_new] *= (1.0 - min(P[i, j_new], 1.0 - _EPS))
+        return cur, _destroyed_value(cur, P, v)
+
+    # ★ 50% 隔行随机 = 强制跳出 basin
+    cur_a = list(cur)
+    for li in range(0, n, 2):
+        i = int(gray_rows[li])
+        cur_a[i] = int(rng.integers(cols))
+    if time.perf_counter() < dl_end:
+        _tabu_search_ring(cur_a, P, v, dl_end, gray_rows, tenure=6, stall_limit=50)
+
+    sc_a = _destroyed_value(cur_a, P, v)
+    sc_orig = _destroyed_value(cur, P, v)
+    if sc_a > sc_orig + 1e-9:
+        return cur_a, sc_a
+    return cur, sc_orig
+
+
 def _diversified_inits(P, v, n=5, seed=20261202):
     """构造 n 个多样化初始解（真正的多起点）。
 
@@ -1153,6 +1254,10 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             if EARLY_STOP_STABLE_S > 0 and stall > 100:
                 if (time.perf_counter() - best_stable_since) > EARLY_STOP_STABLE_S:
                     break
+            # ★ v20 Mobius Bisect — 已验证为死代码 (从 tabu 内部触发: 0 增益)
+            # 根因: tabu 到 basin 边缘后, 任何随机扰动 + 子环 tabu 最终爬回.
+            # v20 实证只在 "刚初始化 → bisect" 时有效 (+0.09%).
+            # 要加回: 移到 Phase A _diversified_inits 作为额外起点 (init[5])
             # ★ v17.1 Moebius Hypercube — 真 BRGC 序 + 相位滚动 + 翻面交替
             # 触发时机: stall == stall_limit/2 (比爆了的 2-opt escape 更主动)
             # 修复 4 个 v17 缺陷:

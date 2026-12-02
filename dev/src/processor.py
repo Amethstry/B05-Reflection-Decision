@@ -778,7 +778,7 @@ def _evolve_population(P, v, deadline, population, pressure, rng,
             if _t.perf_counter() >= refine_deadline:
                 break
             try:
-                refined, rscore = _tabu_search(child, P, v, refine_deadline,
+                refined, rscore, _ = _tabu_search(child, P, v, refine_deadline,
                                                 tenure=refine_tenure,
                                                 stall_limit=200,
                                                 max_iter=50000,
@@ -1451,8 +1451,14 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             _delta_dirty = True
             cur_score = obj.destroyed()
 
-    return best, best_score
-    return best, best_score
+    return best, best_score, {
+        "moebius_loops": int(moebius_n),          # 绕环圈数 (翻面次数)
+        "orbit_no_gain": int(orbit_no_gain),       # 连续无增益绕圈数
+        "cut_streak": int(cut_streak),             # 连续 0-scan_moves 次数
+        "cut_budget_left": int(cut_budget),        # 剩余剪开预算
+        "stall_iters": int(stall),                 # 最终 stall 值
+        "total_iters": int(it),                    # 总迭代数
+    }
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1651,14 +1657,14 @@ def _ils(P, v, init, time_budget, seed=20261201):
     rng = np.random.default_rng(seed)
     deadline = time.perf_counter() + time_budget
 
-    best, best_score = _tabu_search(init, P, v, deadline)
+    best, best_score, _ = _tabu_search(init, P, v, deadline)
 
     while time.perf_counter() < deadline:
         if rng.random() < 0.5:
             start = _grasp_solution(P, v, rng, alpha=float(rng.uniform(0.1, 0.5)))
         else:
             start = _ruin_recreate(best, P, v, rng, frac=float(rng.uniform(0.02, 0.10)))
-        loc, loc_score = _tabu_search(start, P, v, deadline)
+        loc, loc_score, _ = _tabu_search(start, P, v, deadline)
         if loc_score > best_score + 1e-12:
             best, best_score = loc, loc_score
 
@@ -2161,7 +2167,7 @@ def _path_relink(A, B, P, v, deadline, tabu_tenure=10, local_steps=30,
         cur_score = _destroyed_value(cur, P, v)
         if cur_score > best_score:
             best_score = cur_score; best = list(cur)
-        cur, cur_score = _tabu_search(cur, P, v, deadline,
+        cur, cur_score, _ = _tabu_search(cur, P, v, deadline,
                                        tenure=tabu_tenure, stall_limit=150, max_iter=local_steps)
         if cur_score > best_score:
             best_score = cur_score; best = list(cur)
@@ -2203,7 +2209,7 @@ def _es_evolve(P, v, seeds, deadline, rng, k_elite=3, mu=8, theta=None):
                 frac = float(rng.uniform(max(0.02, frac_mean * 0.5), min(0.2, frac_mean * 1.5)))
                 child = _ruin_recreate(parent, P, v, rng, frac=frac)
             tabu_t = theta.get("tabu_tenure", 12) if theta else 12
-            child, _ = _tabu_search(child, P, v, deadline,
+            child, _, _ = _tabu_search(child, P, v, deadline,
                                     tenure=tabu_t, stall_limit=300, max_iter=2000,
                                     theta=None)
             offspring.append(child)
@@ -2533,7 +2539,7 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     reserve_fraction = max(0.0, min(0.85, reserve_fraction))
     phase_a_budget = max(0.5, budget * (1.0 - reserve_fraction))
     phase_a_deadline = min(deadline, time.perf_counter() + phase_a_budget)
-    best, best_score = _tabu_search(inits[0], P, v, phase_a_deadline,
+    best, best_score, phase_a_mobius = _tabu_search(inits[0], P, v, phase_a_deadline,
                                      theta=None, gating=None)  # v23: 关 theta/gating
     # ★ 不要 Phase A 后全量重算 — tabu_search 增量累积是正确的, _destroyed_value 会漂移!
     candidates = _add_candidate(candidates, best, best_score)
@@ -2560,6 +2566,8 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     phase_b_max_s = float(os.environ.get("PROCESSOR_PHASE_B_MAX_S", "3"))
     phase_b_deadline = min(deadline, time.perf_counter() + phase_b_max_s)
     stagnation = 0
+    # ★ v25.1: 累计莫比乌斯拓扑状态 — 喂给 LLM 诊断
+    last_mobius = phase_a_mobius
 
     while time.perf_counter() < min(deadline - 1.5, phase_b_deadline):
         remaining = min(deadline, phase_b_deadline) - time.perf_counter()
@@ -2570,11 +2578,30 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
         if stagnation >= 3 and r_loop >= 3:
             break
 
-        # ── Short-term reflection (LLM) ──
+        # ── Short-term reflection (LLM) + ★ v25.1 莫比乌斯拓扑诊断 ──
         diag = _diagnose(best, P, v)
         fm_summary = failure_mem.recent_summary(n=5)
         alns_best = alns.recent_best()
         alns_stats = alns.summary()
+        # ★ v25.1: 构造拓扑诊断 prompt
+        if last_mobius:
+            mm_lines = [
+                f"Moebius loops (翻面次数): {last_mobius['moebius_loops']}",
+                f"Orbit no-gain (连续绕圈无增量): {last_mobius['orbit_no_gain']}",
+                f"Cut streak (连续 scan=0): {last_mobius['cut_streak']}",
+                f"Cut budget left: {last_mobius['cut_budget_left']}",
+                f"Stall iters: {last_mobius['stall_iters']}",
+            ]
+            # 拓扑诊断 → 反思建议:
+            if last_mobius["orbit_no_gain"] >= 2:
+                mm_lines.append("  ⚠ fundamental group 提示: 已绕 ≥2 圈无增量 → 必须换 basin")
+            if last_mobius["cut_streak"] >= 2:
+                mm_lines.append("  ⚠ 剪开耗尽: cut_streak≥2 + cut_budget=0 → 普通 restart 无效")
+            if last_mobius["moebius_loops"] > 0 and last_mobius["cut_budget_left"] > 0:
+                mm_lines.append(f"  ✓ 可做: bisect_restart (剩余预算 {last_mobius['cut_budget_left']})")
+            mobius_ctx = "\n".join(mm_lines)
+        else:
+            mobius_ctx = "No moebius data yet (Phase A just finished)"
 
         advice = None
         try:
@@ -2584,7 +2611,9 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                  "previous_advice": prev_advice,
                  "failure_memory": fm_summary,
                  "alns_best_op": alns_best,
-                 "alns_stats": alns_stats},
+                 "alns_stats": alns_stats,
+                 "mobius_topology": mobius_ctx,
+                 "mobius_meta": last_mobius or {}},
                 _ADVICE_SCHEMA,
                 budget=max(3.0, min(10.0, remaining - 1.0)),
             )
@@ -2646,15 +2675,18 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                                         grad_top_hint=grad_top_hint)
             start_tag = "llm_guided"
 
-        # ── tabu polish (0.8s) ──
+        # ── tabu polish (0.8s) — ★ v25: 拿 mobius_meta 喂给 LLM! ──
         sub_dl = min(deadline, time.perf_counter() + 0.8)
-        loc, loc_score = _tabu_search(start, P, v, sub_dl,
-                                       theta=None, gating=None)
+        loc, loc_score, mobius_meta = _tabu_search(start, P, v, sub_dl,
+                                                    theta=None, gating=None)
         candidates = _add_candidate(candidates, loc, loc_score)
 
         # ── ALNS weight update (only for ALNS starts) ──
         if use_alns:
             alns.update(op_name, loc_score - best_score)
+
+        # ★ v25.1: 更新拓扑状态 (下一轮 LLM 诊断用)
+        last_mobius = mobius_meta
 
         # ── failure memory + update best ──
         failure_mem.record(llm_focus, loc_score, best_score, llm_frac,
@@ -2673,6 +2705,9 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                  "strategy": strat,
                  "start_tag": start_tag,
                  "alns_op": op_name if use_alns else None,
+                 "mobius_loops": mobius_meta["moebius_loops"],
+                 "mobius_orbit_nogain": mobius_meta["orbit_no_gain"],
+                 "mobius_cut_streak": mobius_meta["cut_streak"],
                  "restart_focus": list(llm_focus)[:5],
                  "restart_ruin_frac": round(float(llm_frac), 3),
                  "elite_n": len(candidates),
@@ -2759,7 +2794,7 @@ def process(scene, mode):
                 P, v, inits, budget, getattr(scene, "name", "?"), client)
         else:
             # 无 LLM 时：直接用 Hungarian + tabu (保持稳定)
-            result, _tscore = _tabu_search(inits[0], P, v,
+            result, _tscore, _ = _tabu_search(inits[0], P, v,
                                             time.perf_counter() + budget)
             rounds = None
 

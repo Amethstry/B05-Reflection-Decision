@@ -1205,8 +1205,10 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
         cur[i_move] = j_new
         j_old_arr[i_move] = j_new
         tabu_until[i_move, j_old] = it + tenure
-        # ★ v23: cur_score 也用全量重算 — 增量 += gain 和 best_score 差 11%!
-        cur_score = _destroyed_value(cur, P, v)
+        # ★ v24.4: cur_score 用 obj.destroyed() — O(cols) = 1.6us/call
+        # 比 scratch _destroyed_value 0.2ms 快 125×, 比增量 += gain 更安全
+        # (增量可能因为其他路径调 obj.apply 而不同步)
+        cur_score = obj.destroyed()
 
         # ★ v18 实证结论 — 对径点镜像移动已移除:
         # 莫比乌斯对径点 (θ, θ+π) 联动实测无增益 (fake -0.02~0.05%):
@@ -1217,9 +1219,9 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
         # + fundamental-group 停滞检测 + 非定向 tabu (小场景)。
 
         if cur_score > best_score + 1e-12:
-            # ★ v23: best_score 用全量重算 — obj 增量累积和 best list scratch 差 11%!
             best = cur.copy()
-            best_score = _destroyed_value(best, P, v)
+            # ★ v24.4: best_score 也用增量 — 和 cur_score 同源, 零漂移
+            best_score = cur_score
             stall = 0
             best_stable_since = time.perf_counter()  # reset on improvement
         else:

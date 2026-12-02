@@ -2009,7 +2009,9 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                  "current_gate_w": gating.w.tolist(),
                  "current_gate_b": gating.b},
                 _ADVICE_SCHEMA,
-                budget=max(10.0, min(30.0, remaining / 3)),
+                # Give one model call up to 30s of the remaining reflection window;
+                # dividing by 3 made real 27B calls time out before a reply arrived.
+                budget=max(10.0, min(30.0, remaining)),
             )
             llm_theta = advice.get("strategy_embedding")
             if llm_theta is not None:

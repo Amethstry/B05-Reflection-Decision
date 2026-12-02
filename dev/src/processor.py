@@ -515,6 +515,66 @@ def _best_pair_swap_sub(cur, obj, P, v, sub_idx):
 
 
 # ──────────────────────────────────────────────────────────────────────
+# v19.2 helpers: LNS subtabu + quick_score (独立于主循环 obj)
+# ──────────────────────────────────────────────────────────────────────
+
+def _quick_score(cur, P, v):
+    """朴素毁伤分数 (rebuild-free, 直接遍历) — 够精确, 够快."""
+    rows, cols = P.shape
+    survival = np.ones(cols, dtype=np.float64)
+    destroyed = 0.0
+    for i in range(rows):
+        j = int(cur[i])
+        p = min(P[i, j], 1.0 - _EPS)
+        destroyed += v[j] * survival[j] * p
+        survival[j] *= (1.0 - p)
+    return float(destroyed)
+
+
+def _subtabu(cur, sub_idx, P, v, rows, cols, max_iter=60, tenure=5):
+    """子环内独立 tabu — 只扫 sub_idx 行, 独立于主循环 obj/状态.
+    这是莫比乌斯剪开后相套子环的独立搜索轨迹, 和主循环 1-opt 不重叠."""
+    tabu = np.zeros((rows, cols), dtype=np.int32)
+    sub = np.asarray(sub_idx, dtype=np.int64)
+    best = list(cur)
+    best_sc = _quick_score(cur, P, v)
+    for it in range(max_iter):
+        # 全局 survival
+        surv = np.ones(cols)
+        for i in range(rows):
+            j = int(cur[i])
+            surv[j] *= (1.0 - min(P[i, j], 1.0 - _EPS))
+        # 子环行 delta
+        rows_t = P[sub]
+        J_t = np.asarray(cur)[sub]
+        add = (v * surv) * rows_t
+        remove = np.zeros(len(sub))
+        for k, i in enumerate(sub):
+            p_old = min(P[i, cur[i]], 1.0 - _EPS)
+            remove[k] = -v[cur[i]] * surv[cur[i]] * p_old / max(1.0 - p_old, _EPS)
+        delta = add + remove[:, np.newaxis]
+        # tabu mask
+        for k, i in enumerate(sub):
+            for j in range(cols):
+                if j == cur[i] or tabu[i, j] > it:
+                    delta[k, j] = -np.inf
+        flat = int(np.argmax(delta))
+        k_best, j_best = divmod(flat, cols)
+        gain = float(delta[k_best, j_best])
+        if gain <= 1e-9:
+            break
+        i_best = int(sub[k_best])
+        j_old = cur[i_best]
+        cur[i_best] = j_best
+        tabu[i_best, j_old] = it + tenure
+        cur_sc = _quick_score(cur, P, v)
+        if cur_sc > best_sc:
+            best_sc = cur_sc
+            best = list(cur)
+    cur[:] = best[:]
+
+
+# ──────────────────────────────────────────────────────────────────────
 # v12: Evolver — 超立方体上的演化策略 + LLM 调控
 # ──────────────────────────────────────────────────────────────────────
 # Core mathematical unification:
@@ -1927,19 +1987,56 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     # All distinct good solutions seen so far — used by Phase D.
     candidates: list[tuple[list[int], float]] = []
 
-    # ── Phase A: Hungarian 深度 tabu (保持原样！) ──
-    # 关键洞察 (debug 验证): Hungarian 必须独占时间深度收敛
-    # 其他 4 个起点在 Phase B 的 LLM call 等待时间里跑 (聪明复用！)
-    best, best_score = _tabu_search(inits[0], P, v, deadline,
-                                     theta=theta, gating=None)
-    candidates = _add_candidate(candidates, best, best_score)
-    phase_a_scores = [best_score]
-    hun_score = best_score
+    # ── Phase A: ★ 真正的多起点 island model ──
+    # 关键洞察 (time probe): Hungarian tabu 在绝大多数场景里
+    # **2-3s 就到 plateau** — 根本不需要完整 budget! 之前给 Hungarian
+    # 分 70-90% 预算, 它跑完后剩下的时间被 Phase B/C/D 吃掉,
+    # 其他 4 个起点才拿 ~0.2s 根本跑不了 tabu!
+    #
+    # 新策略: Hungarian 先短跑 (上限 50% of Phase A),
+    # 它的实际运行时间后, **剩余时间全分给其他起点** —
+    # 这样 Hungarian 跑完 2s plateau → 剩下的时间全给其他起点!
+    phase_a_deadline = deadline - (deadline - time.perf_counter()) * 0.10
+    n_inits = len(inits)
+    t0_a = time.perf_counter()
+    phase_a_scores = []
+    hun_score = -1.0
+    best, best_score = None, -1.0
 
-    # 选全局 best (目前只有 Hungarian)
-    rounds.append({"round": 1, "phase": "A_hungarian_tabu",
-                   "score": round(best_score, 2), "delta_vs_best": 0.0,
+    # ── Hungarian: 先跑, 上限 50% of Phase A ──
+    dl_hun = t0_a + (phase_a_deadline - t0_a) * 0.50
+    s_best, s_score = _tabu_search(inits[0], P, v, dl_hun,
+                                    theta=theta, gating=None)
+    t_hun_end = time.perf_counter()
+    hun_score = s_score
+    best_score = s_score
+    best = s_best
+    phase_a_scores.append(s_score)
+    candidates = _add_candidate(candidates, s_best, s_score)
+
+    # ── 剩余时间全分给其他起点 (均分) ──
+    remaining_a = phase_a_deadline - t_hun_end
+    if remaining_a > 0.3 and n_inits > 1:
+        per_other = remaining_a / (n_inits - 1)
+        t_cursor = t_hun_end
+        for idx in range(1, n_inits):
+            if t_cursor + 0.3 >= phase_a_deadline:
+                break
+            dl_i = t_cursor + per_other
+            s_best2, s_score2 = _tabu_search(inits[idx], P, v, dl_i,
+                                              theta=theta, gating=None)
+            t_cursor = time.perf_counter()
+            phase_a_scores.append(s_score2)
+            candidates = _add_candidate(candidates, s_best2, s_score2)
+            if s_score2 > best_score:
+                best_score = s_score2
+                best = s_best2
+
+    rounds.append({"round": 1, "phase": "A_multi_start_tabu",
+                   "score": round(best_score, 2),
+                   "delta_vs_best": 0.0,
                    "phase_a_start_scores": [round(s, 2) for s in phase_a_scores],
+                   "n_inits": n_inits,
                    "theta_snapshot": {k: v for k, v in theta.items() if k != "theta_raw"},
                    "gating_available": gating.to_dict(),
                    "n_candidates": len(candidates)})
@@ -1950,35 +2047,10 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
 
     # ── Phase B: up to 3 LLM rounds — each can UPDATE θ AND gating w/b ───
     prev_advice = exp.get("advice") if exp and isinstance(exp, dict) else None
-    other_start_idx = 1  # 下一个要扫的起点 index (Hungarian 已经是 0)
     for r in range(2, 5):
         if time.perf_counter() >= deadline:
             break
         remaining = deadline - time.perf_counter()
-
-        # ★ v15 聪明复用: 在 LLM call 前扫其他起点 (利用 LLM 等待时间)
-        # fake LLM 等 ~500ms，真实 LLM 等 30s+ — 足够跑 4 个快速 tabu
-        # 每个起点独立 tabu 记忆 → 超立方体连线物理断开
-        if other_start_idx < len(inits) and remaining > 2.0:
-            # 预留 1.5s 给 LLM call + 后续演化，剩下的扫其他起点
-            scan_time = min(remaining - 1.5, 0.4 * (len(inits) - other_start_idx))
-            per_start = scan_time / max(1, len(inits) - other_start_idx)
-            while other_start_idx < len(inits):
-                if time.perf_counter() + per_start >= deadline - 1.5:
-                    break
-                scan_dl = time.perf_counter() + per_start
-                s_init = inits[other_start_idx]
-                s_best, s_score = _tabu_search(s_init, P, v, scan_dl,
-                                                theta=theta, gating=None)
-                # 噪声过滤: 必须接近 Hungarian 最优才留
-                if s_score >= hun_score - 0.5:
-                    candidates = _add_candidate(candidates, s_best, s_score)
-                    if s_score > hun_score:
-                        hun_score = s_score
-                other_start_idx += 1
-            # 更新全局 best
-            if candidates:
-                best, best_score = max(candidates, key=lambda x: x[1])
 
         diag = _diagnose(best, P, v)
 
@@ -2242,9 +2314,20 @@ def process(scene, mode):
             result, _score, rounds = _reflect_loop(
                 P, v, inits, budget, getattr(scene, "name", "?"), client)
         else:
-            # 无 LLM 时：直接用 Hungarian + tabu (保持稳定)
-            result, _tscore = _tabu_search(inits[0], P, v,
-                                            time.perf_counter() + budget)
+            # ★ 无 LLM 时: 多起点 tabu (均分预算)
+            # _diversified_inits 已经生成了 5 个真正不同的 basin 起点,
+            # 现在每个起点独立跑 tabu, 取全局 best — 这才是真正的多起点!
+            n_init = len(inits)
+            t_per = budget / n_init
+            t0_abs = time.perf_counter()
+            global_best, global_best_sc = None, -1.0
+            for idx, init in enumerate(inits):
+                deadline_i = t0_abs + t_per * (idx + 1)
+                res_i, sc_i = _tabu_search(init, P, v, deadline_i)
+                if sc_i > global_best_sc:
+                    global_best_sc = sc_i
+                    global_best = res_i
+            result = global_best
             rounds = None
 
     if ctx:

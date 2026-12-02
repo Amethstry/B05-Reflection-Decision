@@ -1927,10 +1927,14 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     # All distinct good solutions seen so far — used by Phase D.
     candidates: list[tuple[list[int], float]] = []
 
-    # ── Phase A: Hungarian 深度 tabu (保持原样！) ──
-    # 关键洞察 (debug 验证): Hungarian 必须独占时间深度收敛
-    # 其他 4 个起点在 Phase B 的 LLM call 等待时间里跑 (聪明复用！)
-    best, best_score = _tabu_search(inits[0], P, v, deadline,
+    # ── Phase A: Hungarian 深度 tabu，但为 Phase B 的 LLM 反思预留时间 ──
+    # 旧实现让 Phase A 用满整个 deadline，导致后面的 LLM 轮次永远不会执行。
+    # 默认保留 40% 预算给反思/演化；可用环境变量覆盖，设为 0 可恢复旧行为。
+    reserve_fraction = float(os.environ.get("PROCESSOR_REFLECTION_RESERVE_FRACTION", "0.4"))
+    reserve_fraction = max(0.0, min(0.8, reserve_fraction))
+    phase_a_budget = max(0.5, budget * (1.0 - reserve_fraction))
+    phase_a_deadline = min(deadline, time.perf_counter() + phase_a_budget)
+    best, best_score = _tabu_search(inits[0], P, v, phase_a_deadline,
                                      theta=theta, gating=None)
     candidates = _add_candidate(candidates, best, best_score)
     phase_a_scores = [best_score]
@@ -2173,6 +2177,15 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                                "score": round(score, 2),
                                "delta_vs_best": round(score - best_score, 2)})
 
+    if candidates:
+        best, best_score = max(
+            ((solution, _destroyed_value(solution, P, v)) for solution, _ in candidates),
+            key=lambda item: item[1],
+        )
+    else:
+        best_score = _destroyed_value(best, P, v)
+    rounds.append({"round": len(rounds) + 1, "phase": "final_selection",
+                   "score": round(best_score, 2), "delta_vs_best": 0.0})
     return best, best_score, rounds
 
 
@@ -2251,7 +2264,7 @@ def process(scene, mode):
         try:
             if rounds:
                 for entry in rounds:                   # audit trail for reviewers
-                    ctx.log.info("reflection_round", phase="reflection", **entry)
+                    ctx.log.info("reflection_round", **entry)
             ctx.log.info("process_done", phase="exit",
                          elapsed_ms=ctx.sw.elapsed_ms())
             ctx.sw.stop()

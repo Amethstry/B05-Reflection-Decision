@@ -350,12 +350,7 @@ def _destroyed_value(result, P, v):
 
 
 def _hungarian_plus(P, v):
-    """1-to-1 Hungarian on P*v (单轮, 不考虑 survival 联动).
-    
-    ★ 已淘汰 (保留作 fallback): Hungarian 是 1-to-1 匹配, 
-    但目标分配是 1-to-many (多攻击者打同目标). 
-    下面的 _iterative_hungarian 和 _greedy_deterministic 才考虑 survival 联动。
-    """
+    """1-to-1 Hungarian assignment on P*v, greedy fallback for remaining rows."""
     rows, cols = P.shape
     scores = P * v[np.newaxis, :]
     row_ind, col_ind = linear_sum_assignment(-scores)
@@ -372,251 +367,55 @@ def _hungarian_plus(P, v):
     return result
 
 
-def _iterative_hungarian(P, v, n_batches=None):
-    """★ 迭代 Hungarian: 分批 1-to-1, 每批后更新 survival.
-    
-    核心修复: Hungarian 是 1-to-1, 但目标分配是 1-to-many —
-    第 2 个攻击者打同目标 j 的边际增益只有 v_j * survival_j * p,
-    survival_j 因前一个攻击者已降低!
-    
-    策略: 每批 min(cols, 剩余行) 行做 Hungarian, 
-    分配后按实际 P_ij 更新 survival_j *= (1-p).
-    下一批 Hungarian 自然避开已经"饱和"的目标.
-    
-    数学上比纯 Hungarian 多考虑了 batch 间的 survival 联动 —
-    是对的, 但同批内的联动还是丢失 (批内还是 1-to-1).
+def _baseline_assignment(P, v, seconds=None):
+    """Fast deterministic baseline: Hungarian + multi-order greedy + short tabu.
+
+    The pure Hungarian assignment optimizes a linear surrogate and ignores the
+    diminishing returns of multiple attackers on one target.  A few greedy
+    marginal-gain starts plus a short tabu polish recover most of that gap
+    while remaining fast enough for the no-reflection mode.
     """
     rows, cols = P.shape
-    if n_batches is None:
-        n_batches = max(1, rows // cols)
-    batch_size = max(cols, rows // n_batches)
-    
-    result = [0] * rows
-    survival = np.ones(cols, dtype=np.float64)
-    rng = np.random.default_rng(20260202)
-    row_order = rng.permutation(rows)
-    
-    idx = 0
-    while idx < rows:
-        batch = row_order[idx:idx + batch_size]
-        nb = len(batch)
-        # 加权边际增益 = P * v * survival (真正毁伤的边际)
-        scores = P[batch] * v[np.newaxis, :] * survival[np.newaxis, :]
-        row_ind, col_ind = linear_sum_assignment(-scores)
-        
-        # 分配 (row_ind 是 batch 内 index, 转全局)
-        assigned_cols = set()
-        for li, c in zip(row_ind, col_ind):
-            gi = int(batch[li])
-            c = int(c)
-            if c not in assigned_cols:
-                result[gi] = c
-                assigned_cols.add(c)
-        
-        # batch 里没分到的行 → argmax 贪心 (考虑 survival)
-        for li, gi in enumerate(batch):
-            if li not in set(row_ind):
-                gains = v * survival * P[gi]
-                j = int(np.argmax(gains))
-                result[int(gi)] = j
-        
-        # 更新 survival
-        for gi in batch:
-            j = result[int(gi)]
-            survival[j] *= (1.0 - min(P[int(gi), j], 1.0 - _EPS))
-        
-        idx += batch_size
-    
-    return result
-
-
-def _greedy_deterministic(P, v):
-    """★ 确定性边际贪心 (纯最优, 无随机).
-    
-    每行挑 v_j * survival_j * P_ij 最大的 j, 
-    更新 survival_j *= (1 - P_ij).
-    
-    和 GRASP 的区别: GRASP 随机化 alpha=0.3 (挑 top-30%), 
-    这个纯挑最优 — 确定性, 完全可复现, 真正毁伤最优近似。
-    
-    在 conflict/compete 场景 Hungarian plateaus 很早, 
-    这个可能爬到不同 basin (因为不强制 1-to-1).
-    """
-    rows, cols = P.shape
-    survival = np.ones(cols, dtype=np.float64)
-    result = [0] * rows
-    # 按什么顺序? argmax v*P 的行先 (高权重行优先)
-    order = np.argsort(-(P * v[np.newaxis, :]).max(axis=1))
-    for i in order:
-        gains = v * survival * P[i]
-        j = int(np.argmax(gains))
-        result[int(i)] = j
-        survival[j] *= (1.0 - min(P[int(i), j], 1.0 - _EPS))
-    return result
-
-
-def _random_repaired(P, v, rng_seed=20260101):
-    """完全随机 + 一遍 1-opt repair (快, 几秒)."""
-    rows, cols = P.shape
-    rng = np.random.default_rng(rng_seed)
-    result = [int(rng.integers(cols)) for _ in range(rows)]
-    # 一遍 repair
-    survival = np.ones(cols, dtype=np.float64)
-    for i in range(rows):
-        j = result[i]; survival[j] *= (1.0 - min(P[i, j], 1.0 - _EPS))
-    for i in range(rows):
-        j = result[i]; p_old = min(P[i, j], 1.0 - _EPS)
-        if 1.0 - p_old > _EPS:
-            survival[j] = min(1.0, survival[j] / (1.0 - p_old))
-        j_new = int(np.argmax(v * survival * P[i]))
-        result[i] = j_new
-        survival[j_new] *= (1.0 - min(P[i, j_new], 1.0 - _EPS))
-    return result
-
-
-def _short_tabu_start(P, v, seed, steps=300):
-    """★ 非凸优化起点: 随机出发 → 短程 tabu → 收敛到 basin 中心.
-    
-    这是一个真正的非凸优化算子产物, 不是构造法 (GRASP/贪心/Hungarian).
-    
-    Hungarian 是凸优化 (1-to-1 matching on P*v) 全局最优,
-    但目标分配问题是**非凸** (survival 联动), 所以 Hungarian
-    的 basin 不一定是全局最优 basin.
-    
-    从随机出发跑 tabu → 收敛到的 basin 和 Hungarian basin
-    **物理断开** (搜索轨迹完全不重叠) — 这才是真正的多样化起点!
-    
-    300 步 ≈ 0.5-1s, 足够爬到 basin 中心但不深度收敛.
-    """
-    rows, cols = P.shape
-    rng = np.random.default_rng(seed)
-    cur = [int(rng.integers(cols)) for _ in range(rows)]
-    
-    # 复用 _tabu_search 但限制迭代数 (deadline 用很久远, 靠 max_iter 控制)
-    deadline_short = time.perf_counter() + 600.0  # 10min 安全上限, 实际靠 steps 停
-    best, best_sc = _tabu_search(cur, P, v, deadline_short,
-                                   tenure=8, stall_limit=steps // 3,
-                                   max_iter=steps)
-    return list(best)
-
-
-def _sa_start(P, v, seed, steps=200, T0=0.01, alpha=0.98):
-    """★ 非凸优化起点: 模拟退火 (SA) 单轮.
-    
-    SA 天生是 non-convex optimizer — 接受劣解概率 exp(-Δ/T),
-    和 tabu/贪心/ Hungarian 都不同的搜索轨迹.
-    
-    SA 初始温度 T0=0.01 (小, 但对冲突场景足够).
-    降温率 alpha=0.98 → 200 步后 T ≈ 0.01 * 0.98^200 ≈ 0.00018 → 冻结.
-    
-    300 行以下 ~0.3s, 大场景 ~1s.
-    """
-    rows, cols = P.shape
-    rng = np.random.default_rng(seed)
-    cur = [int(rng.integers(cols)) for _ in range(rows)]
-    obj = _IncrementalObjective(P, v, cur)
-    cur_sc = obj.destroyed()
-    best = list(cur); best_sc = cur_sc
-    
-    T = T0
-    j_old = cur[:]
-    for it in range(steps):
-        # 随机翻一行
-        i = int(rng.integers(rows))
-        j_new = int(rng.integers(cols))
-        if j_new == cur[i]:
-            continue
-        j_old_i = cur[i]
-        obj.apply(i, j_old_i, j_new)
-        cur[i] = j_new
-        sc_new = obj.destroyed()
-        delta = sc_new - cur_sc
-        if delta > 0 or rng.random() < np.exp(delta / max(T, 1e-9)):
-            cur_sc = sc_new
-            j_old[i] = j_old_i
-            if cur_sc > best_sc:
-                best_sc = cur_sc; best = list(cur)
-        else:
-            # 撤销
-            obj.apply(i, j_new, j_old_i)
-            cur[i] = j_old_i
-        T *= alpha
-    
-    # 一遍 repair (纯贪心)
-    for i in range(rows):
-        j = cur[i]; cur_sc -= _unit_removal_gain(P, v, cur, i)
-        cur[i] = int(np.argmax([_unit_add_gain(P, v, cur, i, j2) for j2 in range(cols)]))
-        cur_sc += _unit_add_gain(P, v, cur, i, cur[i])
-    
-    return list(best)
-
-
-def _twoopt_start(P, v, seed, rounds=3):
-    """★ 非凸优化起点: 随机出发 → 3 轮 2-opt (pair-swap).
-    
-    2-opt 是跨行协调算子 — 换两行分配同时考虑 survival 变化,
-     Hungarian/贪心/SA 都不做跨行 pair-swap.
-    
-    3 轮 ≈ 0.1-0.3s, 特别快.
-    """
-    rows, cols = P.shape
-    rng = np.random.default_rng(seed)
-    cur = [int(rng.integers(cols)) for _ in range(rows)]
-    obj = _IncrementalObjective(P, v, cur)
-    rows_idx = np.arange(rows)
-    
-    for _ in range(rounds):
-        improved = True
-        while improved:
-            improved = False
-            i1, i2, pair_gain = _best_pair_swap(cur, obj, P, v, rows_idx)
-            if pair_gain > 1e-9:
-                j1, j2 = cur[i1], cur[i2]
-                obj.apply(i1, j1, j2)
-                obj.apply(i2, j2, j1)
-                cur[i1], cur[i2] = j2, j1
-                improved = True
-    
-    return list(cur)
-
-
-# helper for _sa_start
-def _unit_removal_gain(P, v, cur, i):
-    """单位 i 离开当前目标的毁伤损失 (边际)."""
-    j = cur[i]
-    p = min(P[i, j], 1.0 - _EPS)
-    return v[j] * p  # 简化: survival 近似不变
-
-def _unit_add_gain(P, v, cur, i, j):
-    """单位 i 分配到目标 j 的毁伤增益 (简化边际)."""
-    p = min(P[i, j], 1.0 - _EPS)
-    return v[j] * p
+    candidates = [_hungarian_plus(P, v)]
+    orders = [
+        list(range(rows)),
+        list(np.argsort(-(P * v).max(axis=1))),
+        list(np.argsort(-(P * v).sum(axis=1))),
+        list(reversed(range(rows))),
+    ]
+    for order in orders:
+        survival = np.ones(cols, dtype=np.float64)
+        result = [0] * rows
+        for i in order:
+            gains = v * survival * P[i]
+            j = int(np.argmax(gains))
+            result[i] = j
+            survival[j] *= 1.0 - P[i, j]
+        candidates.append(result)
+    best = max(candidates, key=lambda result: _destroyed_value(result, P, v))
+    if seconds is None:
+        try:
+            seconds = float(os.environ.get("PROCESSOR_NORETHINK_SEARCH_SECONDS", "0.5"))
+        except ValueError:
+            seconds = 0.5
+    seconds = max(0.0, min(2.0, seconds))
+    if seconds > 0:
+        best, _ = _tabu_search(best, P, v, time.perf_counter() + seconds)
+    return best
 
 
 def _diversified_inits(P, v, n=5, seed=20261202):
     """构造 n 个多样化初始解（真正的多起点）。
-    
-    ★★★ 核心: 凸起点 + 非凸优化起点混合!
-    
-    Hungarian 是凸优化 (1-to-1 matching on P*v) 全局最优,
-    但目标分配问题是**非凸** (survival 联动) — Hungarian basin
-    不一定是全局最优 basin (实测 greedy_det 在大多数场景比 Hun 好!)
-    
-    所以策略 (基于 init time probe):
-      [0] Hungarian    (凸起点, 保留)        ← 基线
-      [1] greedy_det    (纯边际贪心)          ← 构造法里最强
-      [2] short_tabu 300步 (非凸优化★)      ← **初始分直接 > Hun!** (0.01-0.7s)
-      [3] short_tabu 200步 (另一个 seed)     ← 不同随机起点 → 另一个 basin
-      [4] GRASP α=0.5                         ← 随机化构造补充
-    
-    实测 init 总时间:
-      小场景 50x20  = 0.02s    (零成本)
-      中场景 400x300 = 0.5s    (可接受)
-      大场景 500x200 = 0.7s    (可接受)
-    
-    关键: short_tabu 是**真正的非凸优化算子**, 不是构造法!
-    它从随机出发跑 tabu → 收敛到的 basin 和 Hungarian 物理断开,
-    而且实测初始分数已经高于 Hungarian — 后续跑完整 tabu 只会更好!
+
+    5 种完全不同的初始化策略 → 5 个落在超立方体不同 basin 的解。
+    每个解独立跑 tabu，各自拥有独立 tabu 记忆 → 起点间连线被断开。
+
+    Strategy breakdown:
+      init[0] Hungarian (α=1.0)          ← P*v 线性最优
+      init[1] Hungarian (α=0.7 + noise)  ← 加权降 + 随机扰动
+      init[2] argmax P[i,:]              ← 纯概率贪心 (不看价值)
+      init[3] argmax P[i,:]*v            ← 价值加权贪心
+      init[4] greedy block-split          ← 分块 (前半看概率后半看价值)
     """
     rng = np.random.default_rng(seed)
     rows, cols = P.shape
@@ -630,34 +429,44 @@ def _diversified_inits(P, v, n=5, seed=20261202):
         seen.add(h)
         return True
 
-    # ── init[0]: Hungarian 凸起点 (基线) ──
+    # ── init[0]: Hungarian 线性最优 ──
     s0 = _hungarian_plus(P, v)
     if _unique(s0): inits.append(s0)
 
-    # ── init[1]: greedy_det (纯 v*survival*P argmax) ──
-    # 实测比 Hungarian 好 (500x200: Hun 85.04% vs greedy_det 96.19%)
-    s1 = _greedy_deterministic(P, v)
+    # ── init[1]: Hungarian with noise (降权 + 随机扰动) ──
+    noise_mag = max(0.05, np.mean(P) * 0.3)
+    scores_noisy = P * v[np.newaxis, :] + rng.uniform(-noise_mag, noise_mag, P.shape)
+    row_ind, col_ind = linear_sum_assignment(-scores_noisy)
+    s1 = [0] * rows; assigned = set()
+    for r, c in zip(row_ind, col_ind):
+        s1[int(r)] = int(c); assigned.add(int(r))
+    for i in range(rows):
+        if i not in assigned:
+            s1[i] = int(np.argmax(scores_noisy[i]))
     if _unique(s1): inits.append(s1)
 
-    # ── init[2]: ★ 非凸优化 — 短程 tabu 300 步 ──
-    # 实测: conflict 40x30 → 53.30% (Hun 49.24%); 500x200 → 97.06% (Hun 85.04%)!
-    s2 = _short_tabu_start(P, v, seed=seed+1, steps=300)
+    # ── init[2]: 纯概率贪心 ──
+    s2 = [int(np.argmax(P[i])) for i in range(rows)]
     if _unique(s2): inits.append(s2)
 
-    # ── init[3]: ★ 非凸优化 — 短程 tabu 200 步 (不同 seed) ──
-    s3 = _short_tabu_start(P, v, seed=seed+2, steps=200)
+    # ── init[3]: 价值加权贪心 ──
+    s3 = [int(np.argmax(P[i] * v)) for i in range(rows)]
     if _unique(s3): inits.append(s3)
 
-    # ── init[4]: GRASP α=0.5 (随机化) ──
-    s4 = _grasp_solution(P, v, rng, alpha=0.5)
+    # ── init[4]: 分块混合 ──
+    mid = rows // 2
+    s4 = [0] * rows
+    for i in range(mid):
+        s4[i] = int(np.argmax(P[i]))          # 前半: 概率优先
+    for i in range(mid, rows):
+        s4[i] = int(np.argmax(P[i] * v))      # 后半: 价值优先
     if _unique(s4): inits.append(s4)
 
-    # 不够补更多 short_tabu (不同 seed)
-    extra_seed = seed + 100
+    # 如果去重后不够 n，补随机 + repair
     while len(inits) < n:
-        s_extra = _short_tabu_start(P, v, seed=extra_seed, steps=150)
-        extra_seed += 1
-        if _unique(s_extra): inits.append(s_extra)
+        rand_assign = [int(rng.integers(cols)) for _ in range(rows)]
+        if _unique(rand_assign):
+            inits.append(rand_assign)
 
     return inits[:n]
 
@@ -740,66 +549,6 @@ def _best_pair_swap_sub(cur, obj, P, v, sub_idx):
     flat = int(np.argmax(delta))
     a1, a2 = divmod(flat, n)
     return int(sub[a1]), int(sub[a2]), float(delta[a1, a2])
-
-
-# ──────────────────────────────────────────────────────────────────────
-# v19.2 helpers: LNS subtabu + quick_score (独立于主循环 obj)
-# ──────────────────────────────────────────────────────────────────────
-
-def _quick_score(cur, P, v):
-    """朴素毁伤分数 (rebuild-free, 直接遍历) — 够精确, 够快."""
-    rows, cols = P.shape
-    survival = np.ones(cols, dtype=np.float64)
-    destroyed = 0.0
-    for i in range(rows):
-        j = int(cur[i])
-        p = min(P[i, j], 1.0 - _EPS)
-        destroyed += v[j] * survival[j] * p
-        survival[j] *= (1.0 - p)
-    return float(destroyed)
-
-
-def _subtabu(cur, sub_idx, P, v, rows, cols, max_iter=60, tenure=5):
-    """子环内独立 tabu — 只扫 sub_idx 行, 独立于主循环 obj/状态.
-    这是莫比乌斯剪开后相套子环的独立搜索轨迹, 和主循环 1-opt 不重叠."""
-    tabu = np.zeros((rows, cols), dtype=np.int32)
-    sub = np.asarray(sub_idx, dtype=np.int64)
-    best = list(cur)
-    best_sc = _quick_score(cur, P, v)
-    for it in range(max_iter):
-        # 全局 survival
-        surv = np.ones(cols)
-        for i in range(rows):
-            j = int(cur[i])
-            surv[j] *= (1.0 - min(P[i, j], 1.0 - _EPS))
-        # 子环行 delta
-        rows_t = P[sub]
-        J_t = np.asarray(cur)[sub]
-        add = (v * surv) * rows_t
-        remove = np.zeros(len(sub))
-        for k, i in enumerate(sub):
-            p_old = min(P[i, cur[i]], 1.0 - _EPS)
-            remove[k] = -v[cur[i]] * surv[cur[i]] * p_old / max(1.0 - p_old, _EPS)
-        delta = add + remove[:, np.newaxis]
-        # tabu mask
-        for k, i in enumerate(sub):
-            for j in range(cols):
-                if j == cur[i] or tabu[i, j] > it:
-                    delta[k, j] = -np.inf
-        flat = int(np.argmax(delta))
-        k_best, j_best = divmod(flat, cols)
-        gain = float(delta[k_best, j_best])
-        if gain <= 1e-9:
-            break
-        i_best = int(sub[k_best])
-        j_old = cur[i_best]
-        cur[i_best] = j_best
-        tabu[i_best, j_old] = it + tenure
-        cur_sc = _quick_score(cur, P, v)
-        if cur_sc > best_sc:
-            best_sc = cur_sc
-            best = list(cur)
-    cur[:] = best[:]
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1203,6 +952,10 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
     cur_score = obj.destroyed()
     best = list(cur)
     best_score = cur_score
+    # ★ v21 early stop for time-score (Q2: time bonus)
+    # If best score stays flat for >1.0s, tabu is stuck in basin center → return early.
+    best_stable_since = time.perf_counter()
+    EARLY_STOP_STABLE_S = float(os.environ.get("PROCESSOR_EARLY_STOP_STABLE_S", "1.0"))
 
     tabu_until = np.zeros((rows, cols), dtype=np.int64)
     j_old_arr = np.asarray(cur, dtype=np.int64)
@@ -1219,7 +972,6 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
 
     stall = 0
     it = 0
-    bisect_fired = False  # v20 Mobius Bisect 每 tabu 只触发一次
     moebius_n = 0  # v17.1 莫比乌斯扫描计数器 — 决定相位与翻面
     cut_streak = 0   # v17.2 连续无改进扫描计数 (剪开判据)
     cut_budget = 2   # v17.2 剪开重启预算 (防预算浪费)
@@ -1394,8 +1146,13 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             best_score = cur_score
             best = cur.copy()
             stall = 0
+            best_stable_since = time.perf_counter()  # reset on improvement
         else:
             stall += 1
+            # ★ v21 early stop: best score flat for >1.0s → return (time-score Q2)
+            if EARLY_STOP_STABLE_S > 0 and stall > 100:
+                if (time.perf_counter() - best_stable_since) > EARLY_STOP_STABLE_S:
+                    break
             # ★ v17.1 Moebius Hypercube — 真 BRGC 序 + 相位滚动 + 翻面交替
             # 触发时机: stall == stall_limit/2 (比爆了的 2-opt escape 更主动)
             # 修复 4 个 v17 缺陷:
@@ -1548,27 +1305,6 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
                     tabu_until = t_phase
                 continue
 
-            # ── ★ v20 Mobius Bisect 早期触发 (cur 还没充分精修!) ──
-            # 关键发现: 直接调 bisect 从 Hungarian init 出发 (changed=31, +0.93%)
-            # 但从 tabu 精修后的 cur 出发 (changed=0, 随机 tabu 又爬回原 basin)
-            # 所以 bisect 要在**搜索早期**触发 — it 在 [800, 1500] 之间触发一次.
-            if (rows >= 16 and 800 <= it <= 1500 and not bisect_fired
-                    and time.perf_counter() < deadline - 0.3):
-                bisect_fired = True
-                gray_q = _gray_permutation(rows, phase=it, reverse=False)
-                t0_bisect = time.perf_counter()
-                cur_before = list(cur)
-                cur_new, sc_new = _mobiur_bisect_step(
-                    cur, P, v, rows, cols, gray_q,
-                    depth=0, max_depth=3,
-                    sub_budget_s=0.6)  # sweet spot: 0.6s (太长爬回原 basin)
-                if sc_new > cur_score + 1e-9:
-                    cur = cur_new
-                    obj.rebuild(cur)
-                    cur_score = sc_new
-                    stall = 0
-                    tabu_until[np.array(cur) != np.array(cur_before)] = 0
-
             if stall >= stall_limit:
                 # 2-opt escape before giving up.
                 i1, i2, pair_gain = _best_pair_swap(cur, obj, P, obj.v, rows_idx)
@@ -1583,26 +1319,6 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
                     cur_score += pair_gain
                     stall = 0
                     continue
-                
-                # ── ★ v20 Mobius Bisect 最后一搏 (2-opt 也失败了!) ──
-                # stall 爆 + 2-opt escape 都没用 → 解卡在了一个死 basin.
-                # 此时莫比乌斯二分剪开: 强制对半分治 → 打破 basin 阻塞!
-                if rows >= 16 and time.perf_counter() < deadline - 1.5:
-                    gray_q = _gray_permutation(rows, phase=it, reverse=False)
-                    t0_bisect = time.perf_counter()
-                    cur_before = list(cur)
-                    cur_new, sc_new = _mobiur_bisect_step(
-                        cur, P, v, rows, cols, gray_q,
-                        depth=0, max_depth=3,
-                        sub_budget_s=min(1.0, deadline - t0_bisect - 0.5))
-                    if sc_new > cur_score + 1e-9:
-                        cur = cur_new
-                        obj.rebuild(cur)
-                        cur_score = sc_new
-                        stall = 0
-                        tabu_until[np.array(cur) != np.array(cur_before)] = 0
-                        continue  # 不 break, 回去继续搜索
-                
                 break
 
         if it % 2000 == 0:  # kill floating-point drift
@@ -1610,148 +1326,6 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             cur_score = obj.destroyed()
 
     return best, best_score
-
-
-# ──────────────────────────────────────────────────────────────────────
-# ★★★ v20 Mobius Bisect (二分剪开 = 递归子环优化) ★★★
-# 原理: rows 行排成大环 (莫比乌斯环) → 对半剪开 → 子环独立优化对方固定
-# 递归二分 → 每层只优化一半 → 二分搜索效果!
-# 和 v19.2 subtabu (同 cur 精修死代码) 的本质区别:
-#   v19.2: 在同一个 cur 上精修 → 和主循环搜索空间 100% 重叠 → 死代码
-#   v20:   剪开 = 子环独立 tabu (对方环行固定不动) → 物理断开搜索!
-#         类似 game theory 交替改善 (alternating optimization), 但递归.
-# ──────────────────────────────────────────────────────────────────────
-
-def _mobiur_bisect_step(cur, P, v, rows, cols, rows_sub,
-                        depth, max_depth, sub_budget_s):
-    """莫比乌斯二分的一层: 对半剪开 rows_sub → 两个子环交替优化.
-    
-    ★ 改法: 直接用完整 _tabu_search, focus_rows=rows_sub (只扫子环行).
-    贪心初始化 + 完整 tabu (带 2-opt escape) → 强得多!
-    
-    参数:
-      cur:          当前全局解 (list[int], len=rows)
-      rows_sub:     本层要优化的行子集 (np.ndarray)
-      depth/max_depth: 递归深度控制
-      sub_budget_s: 本子环预算 (秒)
-    返回: (new_cur, new_score)
-    """
-    rows_sub = np.asarray(rows_sub, dtype=np.int64)
-    n = len(rows_sub)
-    
-    # 终止条件
-    if n < 8 or depth >= max_depth or sub_budget_s < 0.15:
-        # 最小子环: 贪心 improve (一行一行挑 v*survival*P argmax)
-        survival = np.ones(cols, dtype=np.float64)
-        for i in range(rows):
-            j = int(cur[i]); survival[j] *= (1.0 - min(P[i, j], 1.0 - _EPS))
-        for li in range(n):
-            i = int(rows_sub[li])
-            j_old = int(cur[i])
-            p_old = min(P[i, j_old], 1.0 - _EPS)
-            if 1.0 - p_old > _EPS:
-                survival[j_old] = min(1.0, survival[j_old] / (1.0 - p_old))
-            j_new = int(np.argmax(v * survival * P[i]))
-            cur[i] = j_new
-            survival[j_new] *= (1.0 - min(P[i, j_new], 1.0 - _EPS))
-        return cur, _quick_score(cur, P, v)
-    
-    mid = n // 2
-    ring_a = rows_sub[:mid]
-    ring_b = rows_sub[mid:]
-    
-    t0 = time.perf_counter()
-    dl_end = t0 + sub_budget_s
-    rng_sub = np.random.default_rng(42 + depth + int(time.perf_counter() * 1000) % 997)
-    
-    # ── ★ 大扰动: 全 rows 50% 随机 → 一次 tabu_ring → return! ──
-    # 两次 tabu + 中间随机 = step2 把 step1 的好解又毁了 → 降!
-    # 所以只跑一次: 随机 → tabu_ring → 直接 return!
-    cur_a = list(cur)
-    for li in range(0, rows, 2):  # 隔行随机 = 50%
-        cur_a[li] = int(rng_sub.integers(cols))
-    if time.perf_counter() < dl_end:
-        _tabu_search_ring(cur_a, P, v, dl_end, rows_sub,
-                          tenure=6, stall_limit=50)
-    
-    sc_a = _quick_score(cur_a, P, v)
-    sc_orig = _quick_score(cur, P, v)
-    if sc_a > sc_orig + 1e-9:
-        return cur_a, sc_a
-    return cur, sc_orig
-
-
-def _tabu_search_ring(cur, P, v, deadline, ring_rows, tenure=6, stall_limit=30):
-    """只扫 ring_rows 行的完整 tabu (内部用 incremental obj)."""
-    ring_rows = np.asarray(ring_rows, dtype=np.int64)
-    n_ring = len(ring_rows)
-    
-    class _ObjInc:
-        def __init__(self):
-            self.survival = np.ones(P.shape[1], dtype=np.float64)
-            self.destroyed = 0.0
-        def rebuild(self):
-            self.survival = np.ones(P.shape[1], dtype=np.float64)
-            self.destroyed = 0.0
-        def apply(self, i, j_old, j_new):
-            vi = v[j_old] - v[j_new]  # removed_val - new_val (负号在外面)
-            # 简化: 直接用 destroyed_value 增量公式
-            surv = self.survival
-            surv[j_old] = surv[j_old] / (1.0 - min(P[i, j_old], 1.0 - _EPS)) if 1.0 - min(P[i, j_old], 1.0 - _EPS) > _EPS else surv[j_old]
-            surv[j_new] *= (1.0 - min(P[i, j_new], 1.0 - _EPS))
-            old_dmg = v[j_old] * (1.0 - surv[j_old])  # 旧毁伤 (survival 不含 i)
-            new_dmg = v[j_new] * (1.0 - surv[j_new])  # 新毁伤
-            self.destroyed += new_dmg - old_dmg
-    
-    obj = _ObjInc()
-    # 初始化 survival
-    surv = np.ones(P.shape[1], dtype=np.float64)
-    for i in range(P.shape[0]):
-        surv[int(cur[i])] *= (1.0 - min(P[i, int(cur[i])], 1.0 - _EPS))
-    obj.survival = surv
-    sc = _quick_score(cur, P, v)
-    best = list(cur); best_sc = sc
-    
-    tabu = np.zeros(P.shape, dtype=np.int32)
-    stall = 0; it = 0
-    
-    while time.perf_counter() < deadline:
-        it += 1
-        surv = np.ones(P.shape[1], dtype=np.float64)
-        for i in range(P.shape[0]):
-            surv[int(cur[i])] *= (1.0 - min(P[i, int(cur[i])], 1.0 - _EPS))
-        
-        improved = False
-        for li in range(n_ring):
-            i = int(ring_rows[li])
-            j_cur = int(cur[i])
-            p_cur = min(P[i, j_cur], 1.0 - _EPS)
-            if 1.0 - p_cur > _EPS:
-                surv[j_cur] = surv[j_cur] / (1.0 - p_cur)
-            gains = v * surv * P[i]
-            gains[j_cur] = -1e18
-            for j2 in range(P.shape[1]):
-                if tabu[i, j2] > it:
-                    gains[j2] = -1e18
-            j_new = int(np.argmax(gains))
-            if gains[j_new] > 1e-9:
-                tabu[i, j_cur] = it + tenure
-                cur[i] = j_new
-                surv[j_new] *= (1.0 - min(P[i, j_new], 1.0 - _EPS))
-                improved = True
-        
-        sc = _quick_score(cur, P, v)
-        if sc > best_sc + 1e-9:
-            best_sc = sc; best = list(cur); stall = 0
-        else:
-            stall += 1
-        
-        if stall >= stall_limit or not improved:
-            break
-    
-    # 更新 cur 为 best
-    for i in range(P.shape[0]): cur[i] = best[i]
-    return cur, best_sc
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -1834,10 +1408,10 @@ def _ils(P, v, init, time_budget, seed=20261201):
 _ADVICE_SCHEMA = {
     "type": "object",
     "properties": {
-        "reasoning": {"type": "string"},
+        "reasoning": {"type": "string", "maxLength": 160},
         "strategy": {"type": "string",
                      "enum": ["guided_ruin", "grasp_restart", "keep_current"]},
-        "focus_targets": {"type": "array", "items": {"type": "integer"}},
+        "focus_targets": {"type": "array", "items": {"type": "integer"}, "maxItems": 5},
         "ruin_fraction": {"type": "number"},
         "grasp_alpha": {"type": "number"},
         "strategy_embedding": {
@@ -1940,6 +1514,7 @@ _REFLECT_INSTRUCTIONS = (
     "\n"
     "  你可以同时输出显式 mutation_rate / elite_ratio 覆盖自动映射。\n"
     "只输出符合 JSON schema 的对象，额外字段一律不要。"
+    "reasoning 不超过 120 个汉字，不要复述诊断数据；只返回一个完整 JSON 对象，不要 Markdown 代码块。"
 )
 
 # ──────────────────────────────────────────────────────────────────────
@@ -2399,99 +1974,26 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     # All distinct good solutions seen so far — used by Phase D.
     candidates: list[tuple[list[int], float]] = []
 
-    # ── Phase A: ★ 多起点 island model (均衡分预算) ──
-    # 新 _diversified_inits 里, init 本身就有非凸优化产物:
-    #   greedy_det / short_tabu 300步 / short_tabu 200步 / GRASP
-    # 它们的**初始分数已经和 Hungarian 持平或更高**!
-    # 所以 Phase A 里 5 个起点均分 Phase A 预算 — 谁先收敛谁先拿 best,
-    # 最后全 candidates 合并取全局 best.
-    phase_a_deadline = deadline - (deadline - time.perf_counter()) * 0.10
-    n_inits = len(inits)
-    total_a = phase_a_deadline - time.perf_counter()
-    per_init = total_a / max(n_inits, 1)
-    t_cursor = time.perf_counter()
-    phase_a_scores = []
-    hun_score = -1.0
-    best, best_score = None, -1.0
+    # ── Phase A: Hungarian 深度 tabu，但为 Phase B 的 LLM 反思预留时间 ──
+    # 旧实现让 Phase A 用满整个 deadline，导致后面的 LLM 轮次永远不会执行。
+    # 默认保留 40% 预算给反思/演化；可用环境变量覆盖，设为 0 可恢复旧行为。
+    reserve_fraction = float(os.environ.get("PROCESSOR_REFLECTION_RESERVE_FRACTION", "0.4"))
+    reserve_fraction = max(0.0, min(0.8, reserve_fraction))
+    phase_a_budget = max(0.5, budget * (1.0 - reserve_fraction))
+    phase_a_deadline = min(deadline, time.perf_counter() + phase_a_budget)
+    best, best_score = _tabu_search(inits[0], P, v, phase_a_deadline,
+                                     theta=theta, gating=None)
+    candidates = _add_candidate(candidates, best, best_score)
+    phase_a_scores = [best_score]
+    hun_score = best_score
 
-    for idx, init in enumerate(inits):
-        dl_i = t_cursor + per_init
-        s_best, s_score = _tabu_search(init, P, v, dl_i,
-                                        theta=theta, gating=None)
-        t_cursor = time.perf_counter()
-        phase_a_scores.append(s_score)
-        candidates = _add_candidate(candidates, s_best, s_score)
-        if idx == 0:
-            hun_score = s_score  # Hungarian baseline (保持逻辑兼容)
-        if s_score > best_score:
-            best_score = s_score
-            best = s_best
-
-    rounds.append({"round": 1, "phase": "A_multi_start_tabu",
-                   "score": round(best_score, 2),
-                   "delta_vs_best": 0.0,
+    # 选全局 best (目前只有 Hungarian)
+    rounds.append({"round": 1, "phase": "A_hungarian_tabu",
+                   "score": round(best_score, 2), "delta_vs_best": 0.0,
                    "phase_a_start_scores": [round(s, 2) for s in phase_a_scores],
-                   "n_inits": n_inits,
                    "theta_snapshot": {k: v for k, v in theta.items() if k != "theta_raw"},
                    "gating_available": gating.to_dict(),
                    "n_candidates": len(candidates)})
-
-    # ── Phase A.5: ★ Path-Relinking (elite ↔ elite) ────────────────────────
-    # 论文: Martí et al. 2006 "Multi-start Methods for Combinatorial Optimization",
-    #       Resende et al. 2023 "20 Years of GRASP with Path Relinking"
-    # 精英解之间的路径可能穿过单个起点 tabu 看不到的 basin 缝隙!
-    # 原理: 翻几行向另一个 elite 靠近 → 中途 tabu 精修 → 更优解.
-    if (len(candidates) >= 2
-            and time.perf_counter() < deadline - 2.0):
-        # 取 top-3 elite solutions
-        top_elite = sorted(candidates, key=lambda x: x[1], reverse=True)[:3]
-        n_elite = len(top_elite)
-        relink_deadline = min(deadline - 1.0,
-                              time.perf_counter() + (deadline - time.perf_counter()) * 0.10)
-        pr_hits = 0
-
-        for ei in range(n_elite):
-            for ej in range(n_elite):
-                if ei == ej: continue
-                if time.perf_counter() >= relink_deadline: break
-                src, src_sc = top_elite[ei]
-                tgt, tgt_sc = top_elite[ej]
-                if abs(src_sc - tgt_sc) < 1e-9: continue  # 相同跳过
-
-                # 找不同的行 (翻向 target)
-                diff_rows = [i for i in range(rows) if src[i] != tgt[i]]
-                if len(diff_rows) < 2: continue
-
-                cur = list(src)
-                # 每次翻 20% 差异行 → 每段 ~4 步
-                step_size = max(2, len(diff_rows) // 5)
-                rng_pr = np.random.default_rng(ei * 100 + ej + 42)
-
-                for step_start in range(0, len(diff_rows), step_size):
-                    if time.perf_counter() >= relink_deadline: break
-                    chunk = diff_rows[step_start:step_start + step_size]
-                    # 翻向 target
-                    for i in chunk:
-                        cur[i] = tgt[i]
-                    # tabu 精修几秒
-                    if time.perf_counter() < relink_deadline - 0.1:
-                        pr_best, pr_sc = _tabu_search(
-                            cur, P, v,
-                            min(time.perf_counter() + 0.8, relink_deadline),
-                            tenure=6, stall_limit=40, max_iter=80)
-                        candidates = _add_candidate(candidates, pr_best, pr_sc)
-                        if pr_sc > best_score + 1e-9:
-                            best_score = pr_sc
-                            best = pr_best
-                            pr_hits += 1
-                # 更新 elite 列表 (可能有新 top)
-                top_elite = sorted(candidates, key=lambda x: x[1], reverse=True)[:3]
-
-        rounds.append({"round": 1, "phase": "A5_path_relinking",
-                       "score": round(best_score, 2),
-                       "delta_vs_best": round(best_score - hun_score, 2),
-                       "pr_elite_pairs": n_elite * (n_elite - 1),
-                       "pr_improvements": pr_hits})
 
     # LLM pruning hints
     focus_rows_llm: list[int] | None = None
@@ -2499,10 +2001,40 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
 
     # ── Phase B: up to 3 LLM rounds — each can UPDATE θ AND gating w/b ───
     prev_advice = exp.get("advice") if exp and isinstance(exp, dict) else None
-    for r in range(2, 5):
+    other_start_idx = 1  # 下一个要扫的起点 index (Hungarian 已经是 0)
+    try:
+        max_rounds = int(os.environ.get("PROCESSOR_MAX_REFLECTION_ROUNDS", "3"))
+    except ValueError:
+        max_rounds = 3
+    max_rounds = max(1, min(3, max_rounds))
+    for r in range(2, 2 + max_rounds):
         if time.perf_counter() >= deadline:
             break
         remaining = deadline - time.perf_counter()
+
+        # ★ v15 聪明复用: 在 LLM call 前扫其他起点 (利用 LLM 等待时间)
+        # fake LLM 等 ~500ms，真实 LLM 等 30s+ — 足够跑 4 个快速 tabu
+        # 每个起点独立 tabu 记忆 → 超立方体连线物理断开
+        if other_start_idx < len(inits) and remaining > 2.0:
+            # 预留 1.5s 给 LLM call + 后续演化，剩下的扫其他起点
+            scan_time = min(remaining - 1.5, 0.4 * (len(inits) - other_start_idx))
+            per_start = scan_time / max(1, len(inits) - other_start_idx)
+            while other_start_idx < len(inits):
+                if time.perf_counter() + per_start >= deadline - 1.5:
+                    break
+                scan_dl = time.perf_counter() + per_start
+                s_init = inits[other_start_idx]
+                s_best, s_score = _tabu_search(s_init, P, v, scan_dl,
+                                                theta=theta, gating=None)
+                # 噪声过滤: 必须接近 Hungarian 最优才留
+                if s_score >= hun_score - 0.5:
+                    candidates = _add_candidate(candidates, s_best, s_score)
+                    if s_score > hun_score:
+                        hun_score = s_score
+                other_start_idx += 1
+            # 更新全局 best
+            if candidates:
+                best, best_score = max(candidates, key=lambda x: x[1])
 
         diag = _diagnose(best, P, v)
 
@@ -2529,7 +2061,9 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                  "current_gate_w": gating.w.tolist(),
                  "current_gate_b": gating.b},
                 _ADVICE_SCHEMA,
-                budget=max(10.0, min(30.0, remaining / 3)),
+                # Give one model call up to 30s of the remaining reflection window;
+                # dividing by 3 made real 27B calls time out before a reply arrived.
+                budget=max(10.0, min(30.0, remaining)),
             )
             llm_theta = advice.get("strategy_embedding")
             if llm_theta is not None:
@@ -2697,6 +2231,15 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                                "score": round(score, 2),
                                "delta_vs_best": round(score - best_score, 2)})
 
+    if candidates:
+        best, best_score = max(
+            ((solution, _destroyed_value(solution, P, v)) for solution, _ in candidates),
+            key=lambda item: item[1],
+        )
+    else:
+        best_score = _destroyed_value(best, P, v)
+    rounds.append({"round": len(rounds) + 1, "phase": "final_selection",
+                   "score": round(best_score, 2), "delta_vs_best": 0.0})
     return best, best_score, rounds
 
 
@@ -2730,7 +2273,7 @@ def process(scene, mode):
             ctx = None
 
     if mode == "norethink":
-        result = _hungarian_plus(P, v)
+        result = _baseline_assignment(P, v)
         rounds = None
     else:
         # rethink budget in seconds; >= 15s enables LLM reflection rounds.
@@ -2766,27 +2309,31 @@ def process(scene, mode):
             result, _score, rounds = _reflect_loop(
                 P, v, inits, budget, getattr(scene, "name", "?"), client)
         else:
-            # ★ 无 LLM 时: 多起点 tabu (均分预算)
-            # _diversified_inits 已经生成了 5 个真正不同的 basin 起点,
-            # 现在每个起点独立跑 tabu, 取全局 best — 这才是真正的多起点!
-            n_init = len(inits)
-            t_per = budget / n_init
-            t0_abs = time.perf_counter()
-            global_best, global_best_sc = None, -1.0
-            for idx, init in enumerate(inits):
-                deadline_i = t0_abs + t_per * (idx + 1)
-                res_i, sc_i = _tabu_search(init, P, v, deadline_i)
-                if sc_i > global_best_sc:
-                    global_best_sc = sc_i
-                    global_best = res_i
-            result = global_best
+            # 无 LLM 时：直接用 Hungarian + tabu (保持稳定)
+            result, _tscore = _tabu_search(inits[0], P, v,
+                                            time.perf_counter() + budget)
             rounds = None
+
+        # Reflection must never make the answer worse than the no-reflection
+        # baseline.  This also keeps P2 >= P1 under model variance.
+        baseline = _baseline_assignment(P, v)
+        result_score = _destroyed_value(result, P, v)
+        baseline_score = _destroyed_value(baseline, P, v)
+        if baseline_score > result_score + 1e-12:
+            result = baseline
+            if ctx:
+                try:
+                    ctx.log.info("baseline_fallback", phase="exit",
+                                 result_score=round(result_score, 3),
+                                 baseline_score=round(baseline_score, 3))
+                except Exception:
+                    pass
 
     if ctx:
         try:
             if rounds:
                 for entry in rounds:                   # audit trail for reviewers
-                    ctx.log.info("reflection_round", phase="reflection", **entry)
+                    ctx.log.info("reflection_round", **entry)
             ctx.log.info("process_done", phase="exit",
                          elapsed_ms=ctx.sw.elapsed_ms())
             ctx.sw.stop()
@@ -2794,4 +2341,12 @@ def process(scene, mode):
         except Exception:
             pass
 
-    return result
+    if len(result) != scene.rows:
+        raise ValueError(f"processor returned {len(result)} assignments for {scene.rows} rows")
+    cleaned = []
+    for value in result:
+        index = int(value)
+        if index != value or index < 0 or index >= scene.columns:
+            raise ValueError(f"processor returned invalid assignment {value!r}")
+        cleaned.append(index)
+    return cleaned

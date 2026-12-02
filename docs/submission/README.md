@@ -1,10 +1,14 @@
 # B05 官网提交包工作区
 
+队伍：**知行智策队**（编号 T001624）  
+版本：暂定 `v1.0`  
+官方更新：[附件5 评分/数据说明](../integration/OFFICIAL_UPDATE_20261202.md)
+
 ## 当前状态
 
 **代码包：已就绪（临时名）**
 
-- `tmp/integration_processor_20261202_1027/submission/B05_代码_20261202_v2.zip`
+- `tmp/integration_processor_20261202_1027/submission_team/知行智策队_代码_v1.0.zip`
 - SHA-256：`22dca49d279cae93e072152cf90fcbd42d12386f87c46c9fa8d8db4bf38c1982`
 - `check_code`：0 个问题
 
@@ -15,9 +19,11 @@
 - `tmp/integration_processor_20261202_1027/submission_docs/B05_答辩汇报片_V0.1_DRAFT.pptx/.pdf`
 - `tmp/integration_processor_20261202_1027/submission_docs/B05_红蓝对抗场景描述_V0.1_OUTLINE.docx/.pdf`
 
-这些文件都带“草案/待队名”标记，不能直接作为最终提交件。
+这些文件已填入队名，但仍带“草案”标记，不能直接作为最终提交件。
 
 **方案包：未完成**
+
+注意：附件5 明确 8 个变化用例仅作参考，最终重点为 20×50 / 200×500 两个基线用例；10 场景全量数据用于鲁棒性验收。
 
 还缺：
 

@@ -1,5 +1,9 @@
 # 官网提交前准备状态（2026-12-02）
 
+- 队伍：**知行智策队**（编号 T001624）
+- 版本：暂定 `v1.0`
+- 官方口径更新：[附件5 评分/数据说明](OFFICIAL_UPDATE_20261202.md)
+
 ## 1. 已完成的算法验收
 
 - 10 个官方自测场景 × 2 种模式 × 3 轮反思
@@ -13,7 +17,7 @@
 
 评分优化（norethink 基线 + 20 秒/2 轮提交 profile）见 [评分导向的算法优化记录](ALGORITHM_OPTIMIZATION_20261202.md)。
 
-- 临时文件：`tmp/integration_processor_20261202_1027/submission/B05_代码_20261202_v2.zip`
+- 正式命名：`tmp/integration_processor_20261202_1027/submission_team/知行智策队_代码_v1.0.zip`
 - 大小：65,536 bytes
 - SHA-256：`22dca49d279cae93e072152cf90fcbd42d12386f87c46c9fa8d8db4bf38c1982`
 - `check_submission.check_code`：**0 个问题**
@@ -21,9 +25,11 @@
 - 源码：`src/` 下 8 个模块，含 `processor.py`
 - 不含 `tests/`、`tmp/`、`.env`、`.env.local`
 
-这个包仍使用临时名称；正式名称需按官方格式 `<队伍名称>_代码_<版本号>.zip` 重命名。
+代码包已按官方格式命名，内容与评审用 v2 包一致；版本号 `v1.0` 待队长最终确认。
 
 ## 3. 方案包缺口
+
+官方附件5 说明：8 个变化用例仅参考，最终重点为 20×50 / 200×500 两个基线用例；详见 [官方更新说明](OFFICIAL_UPDATE_20261202.md)。
 
 官方 `check_materials` 要求：
 
@@ -41,7 +47,7 @@
 
 ## 4. 文字与演示初稿
 
-以下文件位于 `tmp/integration_processor_20261202_1027/submission_docs/`，均标注“草案/待队名”：
+以下文件位于 `tmp/integration_processor_20261202_1027/submission_docs/`，已填入队名，但仍标注“草案”：
 
 - `B05_成果简介_V1.0_DRAFT.docx/.pdf`
 - `B05_反思式决策解决方案_V0.1_DRAFT.docx/.pdf`

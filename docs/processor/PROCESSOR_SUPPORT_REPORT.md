@@ -4,6 +4,8 @@
 > 模块：dev/src/processor_runtime.py
 > 负责人：邓咏慷
 > 更新：2026-11-24
+>
+> **集成更新（2026-12-02）**：`processor.py` v19 已由邓咏慷交付并合并；依赖、测试与修复记录见 [处理器算法集成与测试记录](../integration/PROCESSOR_INTEGRATION_20261202.md)。本文件保留 v0.2 交付时的接口边界说明。
 
 ## 0. 接口契约速查表（已锁定）
 

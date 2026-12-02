@@ -25,25 +25,25 @@
 - 源码：`src/` 下 8 个模块，含 `processor.py`
 - 不含 `tests/`、`tmp/`、`.env`、`.env.local`
 
-代码包已按官方格式命名，内容与评审用 v2 包一致；版本号 `v1.0` 待队长最终确认。
+代码包已按官方格式命名，包含当前评分 profile 和 `rethink` 兜底；版本号 `v1.0` 待队长最终确认。
 
-## 3. 方案包缺口
+## 3. 第一版方案包
 
 官方附件5 说明：8 个变化用例仅参考，最终重点为 20×50 / 200×500 两个基线用例；详见 [官方更新说明](OFFICIAL_UPDATE_20261202.md)。
 
-官方 `check_materials` 要求：
+已补第一版团队场景：
 
-- `<队伍名称>_Scene/` 目录及配套 JSON
-- `<队伍名称>_红蓝对抗场景描述.pdf`
-- `<队伍名称>_反思式决策解决方案.pdf`
+- `data/team_scenario/team_scene_0_50_20.json`
+- `data/team_scenario/team_scene_1_40_30.json`
+- `data/team_scenario/manifest.json`
 
-当前仓库：
+第一版方案包：
 
-- 没有 `data/team_scenario/` 目录
-- 没有上述两份 PDF
-- 没有答辩汇报片 `.pptx`
-
-所以方案包目前无法通过官方结构检查。
+- 文件：`tmp/integration_processor_20261202_1027/submission_final/知行智策队_方案.zip`
+- SHA-256：`E967CEF0390A2445CAB3D3C4C163F7D0B77117AC1174683D93AEBED8E428A69D`
+- 结构：`知行智策队_Scene/` 2 份 JSON、红蓝对抗场景描述 PDF、反思式决策解决方案 PDF、答辩 PPTX
+- `check_materials`：通过
+- 注意：解决方案 PDF 和答辩 PPTX 仍是草案，专家评分可能一般；第一版用于打通提交链路，冲分前应替换为最终稿。
 
 ## 4. 文字与演示初稿
 

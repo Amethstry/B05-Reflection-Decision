@@ -8,6 +8,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 from src.main import main
+from src import scene_io
 
 
 class RunnerTests(unittest.TestCase):
@@ -33,7 +34,7 @@ class RunnerTests(unittest.TestCase):
     def test_processor_receives_validated_scenes_and_modes(self):
         calls = []
         shared_buffer = []
-        tokens = {"norethink": 10, "rethink": 20}
+        tokens = {"norethink": 1, "rethink": 2}
 
         def processor(scene, mode):
             calls.append((scene.name, scene.rows, scene.columns, scene.data["note"], mode))
@@ -83,44 +84,47 @@ class RunnerTests(unittest.TestCase):
         def processor(scene, mode):
             if scene.name == self.second.name and mode == "rethink":
                 raise RuntimeError("test processor failed")
-            return [0] * scene.rows
+            return [1] * scene.rows
 
         code, log = self.run_main(processor)
         self.assertEqual(code, 1)
         self.assertIn(f"{self.second.name} [rethink]: test processor failed", log)
-        self.assertFalse(self.output.exists())
+        self.assertTrue((self.output / "norethink" / self.first.name).exists())
+        self.assertTrue((self.output / "rethink" / self.first.name).exists())
+        self.assertFalse((self.output / "norethink" / self.second.name).exists())
 
     def test_invalid_processor_output_stops_batch_before_writing(self):
         def processor(scene, mode):
             if scene.name == self.second.name and mode == "rethink":
                 return [True]
-            return [0] * scene.rows
+            return [1] * scene.rows
 
         code, log = self.run_main(processor)
         self.assertEqual(code, 1)
         self.assertIn(f"{self.second.name} [rethink]: results entries must be integers", log)
-        self.assertFalse(self.output.exists())
+        self.assertTrue((self.output / "norethink" / self.first.name).exists())
+        self.assertTrue((self.output / "rethink" / self.first.name).exists())
+        self.assertFalse((self.output / "norethink" / self.second.name).exists())
 
-    def test_publication_failure_rolls_back_first_directory_and_allows_retry(self):
+    def test_streaming_failure_keeps_prior_scene_results(self):
         def processor(scene, _mode):
-            return [0] * scene.rows
+            return [1] * scene.rows
 
-        rename = Path.rename
+        original = scene_io.os.replace
 
         def fail_second(source, target):
-            if target == self.output / "rethink":
+            if Path(target).name == self.second.name and Path(target).parent.name == "rethink":
                 raise OSError("test publication failure")
-            return rename(source, target)
+            return original(source, target)
 
-        with patch.object(Path, "rename", fail_second):
+        with patch.object(scene_io.os, "replace", fail_second):
             code, log = self.run_main(processor)
         self.assertEqual(code, 1)
         self.assertIn("test publication failure", log)
-        self.assertEqual(list(self.output.iterdir()), [])
-
-        code, log = self.run_main(processor)
-        self.assertEqual(code, 0, log)
-        self.assertEqual({item.name for item in self.output.iterdir()}, {"norethink", "rethink"})
+        self.assertTrue((self.output / "norethink" / self.first.name).exists())
+        self.assertTrue((self.output / "rethink" / self.first.name).exists())
+        self.assertTrue((self.output / "norethink" / self.second.name).exists())
+        self.assertFalse((self.output / "rethink" / self.second.name).exists())
 
 
 if __name__ == "__main__":

@@ -120,9 +120,8 @@ class IoTests(unittest.TestCase):
             with self.subTest(name=name), self.assertRaisesRegex(ValueError, "expected scene"):
                 load_scene(self.inputs / name)
 
-    def test_result_schema_does_not_assume_index_base(self):
-        check_result({"results": [0, 1]}, 2)
-        check_result({"results": [1, 2]}, 2)
+    def test_result_schema_is_one_based(self):
+        check_result({"results": [1, 2]}, 2, 2)
         for malformed in (
             [],
             {"result": [1, 1]},
@@ -131,9 +130,11 @@ class IoTests(unittest.TestCase):
             {"results": [1]},
             {"results": [1, True]},
             {"results": [1, 2.0]},
+            {"results": [0, 1]},
+            {"results": [1, 3]},
         ):
             with self.subTest(result=malformed), self.assertRaises(ValueError):
-                check_result(malformed, 2)
+                check_result(malformed, 2, 2)
 
     def test_missing_or_empty_input_directory_fails(self):
         for source in (self.root / "missing", self.inputs):

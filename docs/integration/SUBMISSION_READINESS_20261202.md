@@ -15,19 +15,19 @@
 
 ## 2. 代码包
 
-干净目录构建、官方入口 fake 运行、mock 网关格式检查结果见 [代码包提交前验证](PACKAGE_VALIDATION_20261202.md)。
+干净目录构建、官方入口 fake 运行、mock 网关格式检查结果见 [代码包提交前验证](PACKAGE_VALIDATION_20261202.md)；官方问题 6/7 的修正见 [官方问答修正](OFFICIAL_QA_20261202.md)。
 
 评分优化（norethink 基线 + 20 秒/2 轮提交 profile）见 [评分导向的算法优化记录](ALGORITHM_OPTIMIZATION_20261202.md)。
 
-- 正式命名：`tmp/integration_processor_20261202_1027/submission_team/知行智策队_代码_v1.0.zip`
+- 正式命名：`tmp/integration_processor_20261202_1027/submission_final_v11/知行智策队_代码_v1.1.zip`
 - 大小：65,683 bytes
-- SHA-256：`47c8b1cbc5a1170e8fff35e7a6d166ba8fa74f25829cc351e157f3c5b8cae0e7`
+- SHA-256：`8565dd4d2d5ff6e69a7054700172b7acf4fd9daee41415985e12d4c4c785a80e`
 - `check_submission.check_code`：**0 个问题**
 - 根目录：`Dockerfile`、`run.sh`、`requirements.txt`、`README.md`、`.dockerignore`
 - 源码：`src/` 下 8 个模块，含 `processor.py`
 - 不含 `tests/`、`tmp/`、`.env`、`.env.local`
 
-代码包已按官方格式命名，包含当前评分 profile 和 `rethink` 兜底；版本号 `v1.0` 待队长最终确认。
+代码包已按官方格式命名。v1.1 已按官方问答改为 1-based 输出、逐场景发布，并删除基线兜底；版本号 `v1.1`。
 
 ## 3. 第一版方案包
 

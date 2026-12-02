@@ -1,15 +1,15 @@
 # B05 官网提交包工作区
 
 队伍：**知行智策队**（编号 T001624）  
-版本：暂定 `v1.0`  
+版本：`v1.1`（按官方问答修正）  
 官方更新：[附件5 评分/数据说明](../integration/OFFICIAL_UPDATE_20261202.md)
 
 ## 当前状态
 
-**代码包：已就绪（正式命名）**
+**代码包：v1.1 已就绪（按官方问答修正）**
 
-- `tmp/integration_processor_20261202_1027/submission_team/知行智策队_代码_v1.0.zip`
-- SHA-256：`47c8b1cbc5a1170e8fff35e7a6d166ba8fa74f25829cc351e157f3c5b8cae0e7`
+- `tmp/integration_processor_20261202_1027/submission_final_v11/知行智策队_代码_v1.1.zip`
+- SHA-256：`8565dd4d2d5ff6e69a7054700172b7acf4fd9daee41415985e12d4c4c785a80e`
 - `check_code`：0 个问题
 
 **文字/演示初稿：已生成**

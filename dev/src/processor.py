@@ -2247,7 +2247,7 @@ def process(scene, mode):
         mode:  "norethink" or "rethink" (scene_io.RESULT_DIRS).
 
     Returns:
-        list[int] of length scene.rows, each element in [0, scene.columns).
+        list[int] of length scene.rows, each element in 1..scene.columns (official 1-based).
     """
     P = np.asarray(scene.data["P"], dtype=np.float64)
     v = np.asarray(scene.data["v"], dtype=np.float64)
@@ -2305,21 +2305,6 @@ def process(scene, mode):
                                             time.perf_counter() + budget)
             rounds = None
 
-        # Reflection must never make the answer worse than the no-reflection
-        # baseline.  This also keeps P2 >= P1 under model variance.
-        baseline = _baseline_assignment(P, v)
-        result_score = _destroyed_value(result, P, v)
-        baseline_score = _destroyed_value(baseline, P, v)
-        if baseline_score > result_score + 1e-12:
-            result = baseline
-            if ctx:
-                try:
-                    ctx.log.info("baseline_fallback", phase="exit",
-                                 result_score=round(result_score, 3),
-                                 baseline_score=round(baseline_score, 3))
-                except Exception:
-                    pass
-
     if ctx:
         try:
             if rounds:
@@ -2339,5 +2324,5 @@ def process(scene, mode):
         index = int(value)
         if index != value or index < 0 or index >= scene.columns:
             raise ValueError(f"processor returned invalid assignment {value!r}")
-        cleaned.append(index)
+        cleaned.append(index + 1)
     return cleaned

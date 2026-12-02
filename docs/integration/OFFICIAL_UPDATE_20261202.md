@@ -45,8 +45,8 @@
 
 - 队伍：**知行智策队**（编号 T001624）
 - 版本：暂定 `v1.0`（最终由队长确认）
-- 代码包：`tmp/integration_processor_20261202_1027/submission_team/知行智策队_代码_v1.0.zip`
-- SHA-256：`47c8b1cbc5a1170e8fff35e7a6d166ba8fa74f25829cc351e157f3c5b8cae0e7`
+- 代码包：`tmp/integration_processor_20261202_1027/submission_final_v11/知行智策队_代码_v1.1.zip`
+- SHA-256：`13207ced40a8ff23d0403a6b4b08e73c3a69d3589fb27f802e9c69e7540b6cbe`
 - `check_code`：0 个问题
 
 ## 5. 仍缺

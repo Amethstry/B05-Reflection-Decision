@@ -48,30 +48,36 @@ def fixture_result(scene: scene_io.Scene, _mode: str) -> list[int]:
 
 
 def run_batch(data_root: Path, out_dir: Path, processor: Processor | None) -> None:
-    """Load the batch, then call the processor once per scene and output mode."""
+    """Process each scene and publish its two results immediately.
+
+    The official Q&A requires per-scene output as soon as that scene finishes;
+    waiting for the whole batch would hurt the time score.
+    """
     started = perf_counter()
     scenes = scene_io.load_scenes(data_root)
     logger.info("Validated %d scene files in %s (%.3fs).", len(scenes), data_root, perf_counter() - started)
     if processor is None:
         return
 
+    scene_io.prepare_output_dir(data_root, out_dir)
     started = perf_counter()
-    results = {}
+    published = 0
     for scene in scenes:
+        payloads = {}
         for mode in scene_io.RESULT_DIRS:
             try:
                 values = processor(scene, mode)
-                scene_io.check_result({"results": values}, scene.rows)
+                scene_io.check_result({"results": values}, scene.rows, scene.columns)
             except Exception as exc:
                 raise ProcessingError(f"{scene.name} [{mode}]: {exc}") from exc
-            results[mode, scene.name] = {"results": values.copy()}
-    logger.info("Prepared %d results (%.3fs).", len(results), perf_counter() - started)
-
-    started = perf_counter()
-    scene_io.write_results(data_root, out_dir, results)
+            payloads[mode] = {"results": values.copy()}
+        for mode in scene_io.RESULT_DIRS:
+            scene_io.write_scene_result(out_dir, mode, scene.name, payloads[mode])
+            published += 1
+        logger.info("Published %s (2 modes).", scene.name)
     logger.info(
-        "Wrote %d files to %s (%d each in norethink and rethink, %.3fs).",
-        len(results), out_dir, len(scenes), perf_counter() - started,
+        "Wrote %d files to %s (%.3fs streaming).",
+        published, out_dir, perf_counter() - started,
     )
 
 

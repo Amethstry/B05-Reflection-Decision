@@ -18,6 +18,9 @@ else:
     from scene_io import reject_json_constant, unique_object
 
 MAX_RESPONSE_BYTES = 1_048_576
+DEFAULT_MAX_OUTPUT_TOKENS = 512
+LAST_USAGE: dict[str, int] = {}
+LAST_FINISH_REASON: str | None = None
 
 
 class ModelError(RuntimeError):
@@ -102,8 +105,16 @@ class ModelClient:
         *, budget: float | None = None,
     ) -> dict:
         """Send one request and decode the assistant's JSON object."""
+        global LAST_FINISH_REASON
+        try:
+            max_tokens = int(os.environ.get("LLM_MAX_OUTPUT_TOKENS", str(DEFAULT_MAX_OUTPUT_TOKENS)))
+        except ValueError:
+            raise ModelError("LLM_MAX_OUTPUT_TOKENS must be a positive integer.") from None
+        if max_tokens <= 0:
+            raise ModelError("LLM_MAX_OUTPUT_TOKENS must be a positive integer.")
         payload = {
             "model": self.model,
+            "max_tokens": max_tokens,
             "messages": [
                 {
                     "role": "system",
@@ -113,6 +124,9 @@ class ModelClient:
                 {"role": "user", "content": json.dumps(data, ensure_ascii=False)},
             ],
         }
+        thinking = os.environ.get("LLM_ENABLE_THINKING")
+        if thinking is not None:
+            payload["enable_thinking"] = thinking.strip().lower() in ("1", "true", "yes", "on")
         if self.use_json_schema:
             payload["response_format"] = {
                 "type": "json_schema",
@@ -155,8 +169,16 @@ class ModelClient:
         except (ValueError, RecursionError):
             raise ModelError("Model gateway response is not valid JSON.") from None
 
+        usage = envelope.get("usage") if isinstance(envelope, dict) else None
+        LAST_USAGE.clear()
+        if isinstance(usage, dict):
+            for key in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                if type(usage.get(key)) is int and usage[key] >= 0:
+                    LAST_USAGE[key] = usage[key]
         try:
-            content = envelope["choices"][0]["message"]["content"]
+            choice = envelope["choices"][0]
+            LAST_FINISH_REASON = choice.get("finish_reason")
+            content = choice["message"]["content"]
         except (TypeError, KeyError, IndexError):
             raise ModelError("Model gateway response is missing message content.") from None
         if not isinstance(content, str) or not content.strip():

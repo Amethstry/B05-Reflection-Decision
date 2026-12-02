@@ -28,7 +28,20 @@ numpy==1.26.4
 scipy==1.13.1
 ```
 
-## 3. 先跑 fake 模式（不花钱、不联网）
+## 3. 准备官方自测数据（clone 后必须做）
+
+`data/selftest/` 被 `.gitignore` 排除，clone 下来是空的。需要把官方 `赛题自测场景.zip` 解压到该目录：
+
+```bash
+mkdir -p data/selftest
+python3 -m zipfile -e /path/to/赛题自测场景.zip data/selftest/
+# 如果解压后多套了一层目录，把 scene*.json 移到 data/selftest/ 顶层
+ls data/selftest/scene*.json | wc -l   # 应为 10
+```
+
+官方数据由团队通过允许渠道取得；不要把它提交进公开仓库。没有这 10 个文件时，`test_processor_contract` 和全量运行会失败。详细说明见 [官方自测数据配置](../operations/SELFTEST_DATA_SETUP.md)。
+
+## 4. 先跑 fake 模式（不花钱、不联网）
 
 ```bash
 cd dev
@@ -40,7 +53,7 @@ python3 -B src/main.py --task all --test --out-dir ../tmp/team_fake
 
 预期：`norethink/` 和 `rethink/` 各 10 份 JSON，退出码 0。
 
-## 4. 跑真实模型
+## 5. 跑真实模型
 
 不要提交 `.env` 或 key。用自己的授权环境注入：
 
@@ -60,7 +73,7 @@ python3 -B src/main.py --task all --test --out-dir ../tmp/team_real
 
 建议先只放 1–2 个场景验证，再跑全量。
 
-## 5. 回归测试
+## 6. 回归测试
 
 ```bash
 cd dev
@@ -80,7 +93,7 @@ python3 -B -m unittest tests.test_processor_runtime tests.test_processor_contrac
 
 当前应为 34 + 32 = 66 项通过。
 
-## 6. Docker
+## 7. Docker
 
 ```bash
 docker build -t b05-dev ./dev
@@ -94,7 +107,7 @@ docker run --rm \
 
 容器内不要放 `.env`；官方评测会注入 `LLM_*`。
 
-## 7. 迭代重点
+## 8. 迭代重点
 
 - 算法主体：`dev/src/processor.py`
 - 模型客户端：`dev/src/llm_client.py`
@@ -103,7 +116,7 @@ docker run --rm \
 - 官方评分重点：20×50、200×500 两个基线用例；8 个变化用例仅参考
 - 当前参考指标：10 场景 P2/Ptotal 约 87.45%，两个基线约 91.1%、93.95%
 
-## 8. 提交前
+## 9. 提交前
 
 ```bash
 cd dev

@@ -1034,6 +1034,14 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
         tabu_until[i_move, j_old] = it + tenure
         cur_score += gain
 
+        # ★ v18 实证结论 — 对径点镜像移动已移除:
+        # 莫比乌斯对径点 (θ, θ+π) 联动实测无增益 (fake -0.02~0.05%):
+        # 目标分配问题的 P 矩阵行之间没有"对径"结构,
+        # 行 i 与行 (i+rows/2)%rows 无天然关联, 强行联动只添乱。
+        # 莫比乌斯深层变形的最终有效集 = v17.4:
+        # Gray 环不动点 + 双面扫描 + 剪开重启 + 单边 tenure
+        # + fundamental-group 停滞检测 + 非定向 tabu (小场景)。
+
         if cur_score > best_score + 1e-12:
             best_score = cur_score
             best = cur.copy()

@@ -2247,9 +2247,8 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     # ── Phase A: Hungarian 深度 tabu，但为 Phase B 的 LLM 反思预留时间 ──
     # 旧实现让 Phase A 用满整个 deadline，导致后面的 LLM 轮次永远不会执行。
     # 默认保留 40% 预算给反思/演化；可用环境变量覆盖，设为 0 可恢复旧行为。
-    # ★ v22: reserve_fraction 提高到 0.7 — Phase A 只拿 30% 预算
-    # 因为 early stop 让 Phase A tabu 在 2-3s 就 return (大场 1s, 小场 1.5s)
-    # 多留时间给 Phase B LLM 多轮反思 + Phase C/D
+    # ★ v24.3: reserve_fraction 改回 0.7 — Phase A 拿 30% 预算 = 18s
+    # early stop 1.0s 触发后 ~1.3s return, 给 Phase B 留 ~40s 但 Phase B 只跑 2-3s
     reserve_fraction = float(os.environ.get("PROCESSOR_REFLECTION_RESERVE_FRACTION", "0.7"))
     reserve_fraction = max(0.0, min(0.85, reserve_fraction))
     phase_a_budget = max(0.5, budget * (1.0 - reserve_fraction))
@@ -2270,50 +2269,15 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                    "n_candidates": len(candidates)})
 
 
-    # ★ v24: 新增 LLM 早停审计 + 跳跃方向指导
+    # ★ v24: LLM 跳跃方向指导
     # 不再调 θ/gating (全关), LLM 直接指导搜索方向!
+    # ★ v24.3 砍 Phase A½ LLM audit — fake 拖慢 2s, 真实也没证明有收益
     prev_advice = exp.get("advice") if exp and isinstance(exp, dict) else None
     try:
-        max_rounds = int(os.environ.get("PROCESSOR_MAX_REFLECTION_ROUNDS", "3"))
+        max_rounds = int(os.environ.get("PROCESSOR_MAX_REFLECTION_ROUNDS", "1"))
     except ValueError:
-        max_rounds = 3
-    max_rounds = max(1, min(3, max_rounds))
-
-    # ── v24 Phase A½: LLM 早停审计 ──
-    if time.perf_counter() < deadline - 2.0:
-        diag = _diagnose(best, P, v)
-        plateau_info = {
-            "early_stop_triggered": True,
-            "stable_seconds": 1.0,
-            "destroy_rate": diag["destroy_rate"],
-            "top_residual_attackers": [t["attackers"] for t in diag["top_residual_targets"][:8]],
-        }
-        try:
-            audit = client.complete(
-                "processor_plateau_audit", _REFLECT_INSTRUCTIONS,
-                {"scene": scene_name, "diagnostics": diag, "plateau": plateau_info,
-                 "history": rounds},
-                _ADVICE_SCHEMA,
-                budget=max(5.0, min(10.0, deadline - time.perf_counter() - 2.0)),
-            )
-            if audit.get("keep_searching"):
-                extra_s = float(audit.get("extra_seconds", 2.0))
-                extra_s = max(1.0, min(5.0, extra_s))
-                remaining = deadline - time.perf_counter()
-                if remaining > extra_s + 1.0:
-                    audit_dl = time.perf_counter() + extra_s
-                    audit_best, audit_score = _tabu_search(
-                        list(best), P, v, audit_dl,
-                        theta=None, gating=None)
-                    if audit_score > best_score + 1e-12:
-                        best, best_score = audit_best, audit_score
-                        candidates = _add_candidate(candidates, best, best_score)
-                        rounds.append({"round": len(rounds)+1, "phase": "A_audit_LLM",
-                                       "score": round(best_score,2),
-                                       "delta_vs_best": round(audit_score - hun_score,2),
-                                       "reasoning": audit.get("reasoning","")})
-        except Exception:
-            pass  # fake/失败就跳过审计, 直接进 Phase B
+        max_rounds = 1
+    max_rounds = max(1, min(2, max_rounds))
 
     # ── v24 Phase B: LLM 方向驱动的定向重启 ──
     other_start_idx = 1
@@ -2395,7 +2359,7 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
             start = _llm_guided_restart(best, P, v, rng, focus_set, frac,
                                         grad_top_hint=grad_top_hint)
 
-        restart_dl = min(deadline, time.perf_counter() + max(1.5, remaining * 0.6))
+        restart_dl = min(deadline, time.perf_counter() + 1.0)  # ★ v24.3: 硬 1s 上限
         loc, loc_score = _tabu_search(start, P, v, restart_dl,
                                        theta=None, gating=None)
         candidates = _add_candidate(candidates, loc, loc_score)

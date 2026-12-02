@@ -2305,6 +2305,21 @@ def process(scene, mode):
                                             time.perf_counter() + budget)
             rounds = None
 
+        # Reflection must never make the answer worse than the no-reflection
+        # baseline.  This also keeps P2 >= P1 under model variance.
+        baseline = _baseline_assignment(P, v)
+        result_score = _destroyed_value(result, P, v)
+        baseline_score = _destroyed_value(baseline, P, v)
+        if baseline_score > result_score + 1e-12:
+            result = baseline
+            if ctx:
+                try:
+                    ctx.log.info("baseline_fallback", phase="exit",
+                                 result_score=round(result_score, 3),
+                                 baseline_score=round(baseline_score, 3))
+                except Exception:
+                    pass
+
     if ctx:
         try:
             if rounds:

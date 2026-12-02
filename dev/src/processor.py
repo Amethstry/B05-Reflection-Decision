@@ -2813,7 +2813,7 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
         remaining = min(deadline, phase_b_deadline) - time.perf_counter()
         if remaining < 1.8:
             break
-        if stagnation >= 2:  # ★ v25.9: 2轮没刷新就停 — Hungarian+tabu 已是 basin peak
+        if stagnation >= 4:
             break
 
         # ── Bridge solo advice (零 LLM, 规则引擎主导) ──
@@ -2964,9 +2964,8 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
         final_start = _grasp_solution(P, v, rng)
         final_start_tag = "grasp_final"
 
-    # ★ v25.9: llm_final 只给 0.5s — 实测 Hungarian+tabu 已是 basin peak
-    # llm_final polish 爬不出 basin, 跑久了白浪费时间分
-    llm_guided_dl = min(deadline, time.perf_counter() + 0.5)
+    # ★ 给 LLM-guided tabu 更多时间 (Bridge Loop 已经跑了 2.5s)
+    llm_guided_dl = min(deadline, time.perf_counter() + 2.0)  # 2s 不是 0.5s!
     final_bridge = _mobius_bridge(last_mobius, real_advice, rows=P.shape[0])
     final_loc, final_score, final_mobius = _tabu_search(
         final_start, P, v, llm_guided_dl,

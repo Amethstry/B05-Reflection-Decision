@@ -104,6 +104,7 @@ class ModelClient:
         """Send one request and decode the assistant's JSON object."""
         payload = {
             "model": self.model,
+            "max_tokens": 512,       # v25.5: 硬上限 512 (之前 256 砍太狠 JSON 截断)
             "messages": [
                 {
                     "role": "system",

@@ -2752,8 +2752,8 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
         if remaining < 1.8:
             break
 
-        # stagnation: 2+ rounds no improvement → break (省 LLM 调用)
-        if stagnation >= 2 and r_loop >= 2:
+        # v25.5: 1+ round no improvement → break (砍第二次 LLM 调用, 省 ~8s)
+        if stagnation >= 1:
             break
 
         # ── Short-term reflection (LLM) + ★ v25.1 莫比乌斯拓扑诊断 ──
@@ -2874,8 +2874,8 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                                         grad_top_hint=grad_top_hint)
             start_tag = "llm_guided"
 
-        # ── tabu polish (0.8s) — ★ v25.4 Bridge Layer: 规则引擎 + LLM 翻译 ──
-        sub_dl = min(deadline, time.perf_counter() + 0.8)
+        # ── tabu polish (0.3s) — ★ v25.5: 砍预算, Phase A 已经够了 ──
+        sub_dl = min(deadline, time.perf_counter() + 0.3)
         # ★ Bridge Layer: LLM 显式 directive (校验过) > 规则引擎兜底 > None
         _bridge_action = _mobius_bridge(
             last_mobius or {"orbit_no_gain": 0, "cut_budget_left": 0},

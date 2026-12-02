@@ -2280,4 +2280,12 @@ def process(scene, mode):
         except Exception:
             pass
 
-    return result
+    if len(result) != scene.rows:
+        raise ValueError(f"processor returned {len(result)} assignments for {scene.rows} rows")
+    cleaned = []
+    for value in result:
+        index = int(value)
+        if index != value or index < 0 or index >= scene.columns:
+            raise ValueError(f"processor returned invalid assignment {value!r}")
+        cleaned.append(index)
+    return cleaned

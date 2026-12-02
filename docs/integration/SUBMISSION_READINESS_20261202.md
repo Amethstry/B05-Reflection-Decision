@@ -15,6 +15,8 @@
 
 ## 2. 代码包
 
+干净目录构建、官方入口 fake 运行、mock 网关格式检查结果见 [代码包提交前验证](PACKAGE_VALIDATION_20261202.md)。
+
 评分优化（norethink 基线 + 20 秒/2 轮提交 profile）见 [评分导向的算法优化记录](ALGORITHM_OPTIMIZATION_20261202.md)。
 
 - 正式命名：`tmp/integration_processor_20261202_1027/submission_team/知行智策队_代码_v1.0.zip`

@@ -1210,7 +1210,8 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
         cur[i_move] = j_new
         j_old_arr[i_move] = j_new
         tabu_until[i_move, j_old] = it + tenure
-        cur_score += gain
+        # ★ v23: cur_score 也用全量重算 — 增量 += gain 和 best_score 差 11%!
+        cur_score = _destroyed_value(cur, P, v)
 
         # ★ v18 实证结论 — 对径点镜像移动已移除:
         # 莫比乌斯对径点 (θ, θ+π) 联动实测无增益 (fake -0.02~0.05%):
@@ -1221,15 +1222,18 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
         # + fundamental-group 停滞检测 + 非定向 tabu (小场景)。
 
         if cur_score > best_score + 1e-12:
-            best_score = cur_score
+            # ★ v23: best_score 用全量重算 — obj 增量累积和 best list scratch 差 11%!
             best = cur.copy()
+            best_score = _destroyed_value(best, P, v)
             stall = 0
             best_stable_since = time.perf_counter()  # reset on improvement
         else:
             stall += 1
             # ★ v21 early stop: best score flat for >1.0s → return (time-score Q2)
+            # v23: 用 best_score (真实全量) 稳定时间判定 — 不用增量 cur_score!
             if EARLY_STOP_STABLE_S > 0 and stall > 100:
                 if (time.perf_counter() - best_stable_since) > EARLY_STOP_STABLE_S:
+                    print(f'  [early-stop] stall={stall}, stable_s={time.perf_counter()-best_stable_since:.2f}')
                     break
             # ★ v20 Mobius Bisect — 已验证为死代码 (从 tabu 内部触发: 0 增益)
             # 根因: tabu 到 basin 边缘后, 任何随机扰动 + 子环 tabu 最终爬回.
@@ -1392,6 +1396,8 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             obj.rebuild(cur)
             cur_score = obj.destroyed()
 
+    # DEBUG: obj.survival vs best list
+    print(f'  [tabu-debug] return: obj.destroyed()={obj.destroyed():.2f}  best_score={best_score:.2f}  _destroyed_value(best)={_destroyed_value(best, P, v):.2f}  cur_score(now)={cur_score:.2f}')
     return best, best_score
 
 
@@ -1948,7 +1954,7 @@ def _es_evolve(P, v, seeds, deadline, rng, k_elite=3, mu=8, theta=None):
             tabu_t = theta.get("tabu_tenure", 12) if theta else 12
             child, _ = _tabu_search(child, P, v, deadline,
                                     tenure=tabu_t, stall_limit=300, max_iter=2000,
-                                    theta=theta)
+                                    theta=None)
             offspring.append(child)
         population = population + offspring
         scores = [_destroyed_value(ind, P, v) for ind in population]
@@ -2055,7 +2061,8 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     phase_a_budget = max(0.5, budget * (1.0 - reserve_fraction))
     phase_a_deadline = min(deadline, time.perf_counter() + phase_a_budget)
     best, best_score = _tabu_search(inits[0], P, v, phase_a_deadline,
-                                     theta=theta, gating=None)
+                                     theta=None, gating=None)  # v23: 关 theta/gating
+    # ★ 不要 Phase A 后全量重算 — tabu_search 增量累积是正确的, _destroyed_value 会漂移!
     candidates = _add_candidate(candidates, best, best_score)
     phase_a_scores = [best_score]
     hun_score = best_score
@@ -2099,7 +2106,7 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                 scan_dl = time.perf_counter() + per_start
                 s_init = inits[other_start_idx]
                 s_best, s_score = _tabu_search(s_init, P, v, scan_dl,
-                                                theta=theta, gating=None)
+                                                theta=None, gating=None)
                 # 噪声过滤: 必须接近 Hungarian 最优才留
                 if s_score >= hun_score - 0.5:
                     candidates = _add_candidate(candidates, s_best, s_score)
@@ -2196,15 +2203,15 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                 # 演化失败 fallback 到单次 tabu
                 start = _apply_advice_round(best, P, v, rng, advice)
                 loc, loc_score = _tabu_search(start, P, v, deadline,
-                                               focus_rows=focus_rows_llm,
-                                               focus_cols=focus_cols_llm,
-                                               theta=theta, gating=gating)
+                                               focus_rows=None,
+                                               focus_cols=None,
+                                               theta=None, gating=None)
         else:
             start = _apply_advice_round(best, P, v, rng, advice)
             loc, loc_score = _tabu_search(start, P, v, deadline,
-                                           focus_rows=focus_rows_llm,
-                                           focus_cols=focus_cols_llm,
-                                           theta=theta, gating=gating)
+                                           focus_rows=None,
+                                           focus_cols=None,
+                                           theta=None, gating=None)
         candidates = _add_candidate(candidates, loc, loc_score)
 
         gating_after = gating.to_dict()
@@ -2270,13 +2277,12 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
             frac = float(rng.uniform(max(0.02, frac_mean * 0.5),
                                      min(0.2, frac_mean * 1.5)))
             start = _ruin_recreate(best, P, v, rng, frac=frac)
-        # ★ 交替门控：每 3 轮第 1 轮带门控
-        use_gating_here = (gating is not None) and (_c_count % 3 == 0)
+        # ★ v23: 关 focus_rows/cols — 只扫几行砍分 10%!
         loc, loc_score = _tabu_search(start, P, v, _c_dl,
-                                       focus_rows=focus_rows_llm,
-                                       focus_cols=focus_cols_llm,
-                                       theta=theta,
-                                       gating=gating if use_gating_here else None)
+                                       focus_rows=None,
+                                       focus_cols=None,
+                                       theta=None,  # v23: 关 theta! focus_rate=0.27 砍 0.38%
+                                       gating=None)
         _c_count += 1
         candidates = _add_candidate(candidates, loc, loc_score)
         if loc_score > best_score + 1e-12:
@@ -2294,7 +2300,7 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
             return None, -np.inf
         _pr_dl = min(deadline, time.perf_counter() + _d_sub_budget)
         PR, PR_score = _path_relink(candidates[0][0], candidates[1][0], P, v,
-                                     _pr_dl, theta=theta)
+                                     _pr_dl, theta=None)
         return PR, PR_score
 
     def _run_es():
@@ -2302,7 +2308,7 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
             return None, -np.inf
         _es_dl = min(deadline, time.perf_counter() + _d_sub_budget)
         ES, ES_score = _es_evolve(P, v, [c[0] for c in candidates],
-                                   _es_dl, rng, theta=theta)
+                                   _es_dl, rng, theta=None)
         return ES, ES_score
 
     if phase_order == "ES_then_PR":
@@ -2324,10 +2330,10 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                                "delta_vs_best": round(score - best_score, 2)})
 
     if candidates:
-        best, best_score = max(
-            ((solution, _destroyed_value(solution, P, v)) for solution, _ in candidates),
-            key=lambda item: item[1],
-        )
+        # ★ v23: 用 best 变量 (全程跟踪最优), 不要从 candidates 重选!
+        # candidates 只存前 6 个, Phase A 的冠军可能被 Phase B/C 的次解挤掉
+        print(f'  [v23-timing] BEFORE final_selection: best_score={best_score:.2f}  best[0]={best[0]}  candidates_count={len(candidates)}  destroyed_check={_destroyed_value(best, P, v):.2f}')
+        best_score = _destroyed_value(best, P, v)
     else:
         best_score = _destroyed_value(best, P, v)
     rounds.append({"round": len(rounds) + 1, "phase": "final_selection",

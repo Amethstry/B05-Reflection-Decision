@@ -912,6 +912,9 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
     moebius_n = 0  # v17.1 莫比乌斯扫描计数器 — 决定相位与翻面
     cut_streak = 0   # v17.2 连续无改进扫描计数 (剪开判据)
     cut_budget = 2   # v17.2 剪开重启预算 (防预算浪费)
+    # ★ v17.3 拓扑深层状态
+    orbit_delta = 0.0       # 环绕增益: 每次扫描后 best - 扫描前 best
+    orbit_no_gain = 0       # fundamental group ≅ Z: 连续 2 圈无增益 = 同一 basin 打转
     while it < max_iter and time.perf_counter() < deadline:
         it += 1
         use_focus = (focus_rows is not None and focus_cols is not None
@@ -1105,8 +1108,12 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
                         cur_score += p_gain
                         scan_moves += 1
                 stall = 0
+                # ★ v17.3 拓扑深层机制 — fundamental group ≅ Z:
+                # 莫比乌斯 fundamental group 是 Z: 绕环 N 圈 ≠ 绕 0 圈。
+                # 如果连续 2 圈 best_score 没涨 → 你在同一 basin 里打转。
+                scan_best_before = best_score
+                scan_best_after = best_score  # 稍后重建 cur 后比较
                 # ★ v17.2 剪开性质 — 连续 2 次扫描无改进 → 从 best 剪开重启:
-                # 沿中线剪开莫比乌斯带得到 2 倍长的环 = 更大的搜索空间
                 if scan_moves == 0:
                     cut_streak += 1
                 else:
@@ -1127,9 +1134,45 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
                         j_old_arr[gi] = jc
                         tabu_until[gi, j_old_g] = it + tenure
                         cur_score = obj.destroyed()
-                # 扫描后重建, 杀浮点漂移; delta 下循环重算
+                # ★ v17.3 fundamental-group 停滞: 连续 2 圈 best 没涨
+                orbit_delta = best_score - scan_best_before
+                if orbit_delta <= 1e-9:
+                    orbit_no_gain += 1
+                else:
+                    orbit_no_gain = 0
+                if orbit_no_gain >= 2 and cut_budget > 0 and best_score > 0:
+                    # 拓扑剪开 + 更强扰动 (2-opt 而不是 1-opt):
+                    # fundamental group 告诉你"绕 2 圈还在原地" —
+                    # 必须换 basin, 普通 1-opt 剪不开
+                    cut_budget -= 1
+                    orbit_no_gain = 0
+                    cur = list(best)
+                    obj.rebuild(cur)
+                    cur_score = best_score
+                    i1, i2, pair_gain = _best_pair_swap(
+                        cur, obj, P, obj.v, rows_idx)
+                    if pair_gain > 1e-9:
+                        j1, j2 = cur[i1], cur[i2]
+                        obj.apply(i1, j1, j2)
+                        obj.apply(i2, j2, j1)
+                        cur[i1], cur[i2] = j2, j1
+                        j_old_arr[i1], j_old_arr[i2] = j2, j1
+                        tabu_until[i1, j1] = it + tenure
+                        tabu_until[i2, j2] = it + tenure
+                        cur_score += pair_gain
+                # 扫描后重建, 杀浮点漂移
                 obj.rebuild(cur)
                 cur_score = obj.destroyed()
+                # ★ v17.3 绕环一周 tabu 翻面 (非定向 tabu 空间):
+                # 莫比乌斯带单侧性 = 走一圈回到原点但翻面了。
+                # tabu_until 也做一个 Möbius 变换: 行索引按 phase 重排 +
+                # tenure 减半 + 对角线清零 → 主循环在非定向 tabu 空间里搜索。
+                # ★ 仅小场景启用 (rows<=100): 大场景 tabu 历史结构不能乱。
+                if phase > 0 and rows > 2 and rows <= 100:
+                    t_phase = np.roll(tabu_until.astype(np.int32), shift=phase, axis=0)
+                    t_phase = t_phase // 2
+                    np.fill_diagonal(t_phase, 0)  # 不能 tabu 自己
+                    tabu_until = t_phase
                 continue
 
             if stall >= stall_limit:

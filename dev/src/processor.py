@@ -350,7 +350,12 @@ def _destroyed_value(result, P, v):
 
 
 def _hungarian_plus(P, v):
-    """1-to-1 Hungarian assignment on P*v, greedy fallback for remaining rows."""
+    """1-to-1 Hungarian on P*v (单轮, 不考虑 survival 联动).
+    
+    ★ 已淘汰 (保留作 fallback): Hungarian 是 1-to-1 匹配, 
+    但目标分配是 1-to-many (多攻击者打同目标). 
+    下面的 _iterative_hungarian 和 _greedy_deterministic 才考虑 survival 联动。
+    """
     rows, cols = P.shape
     scores = P * v[np.newaxis, :]
     row_ind, col_ind = linear_sum_assignment(-scores)
@@ -367,18 +372,136 @@ def _hungarian_plus(P, v):
     return result
 
 
+def _iterative_hungarian(P, v, n_batches=None):
+    """★ 迭代 Hungarian: 分批 1-to-1, 每批后更新 survival.
+    
+    核心修复: Hungarian 是 1-to-1, 但目标分配是 1-to-many —
+    第 2 个攻击者打同目标 j 的边际增益只有 v_j * survival_j * p,
+    survival_j 因前一个攻击者已降低!
+    
+    策略: 每批 min(cols, 剩余行) 行做 Hungarian, 
+    分配后按实际 P_ij 更新 survival_j *= (1-p).
+    下一批 Hungarian 自然避开已经"饱和"的目标.
+    
+    数学上比纯 Hungarian 多考虑了 batch 间的 survival 联动 —
+    是对的, 但同批内的联动还是丢失 (批内还是 1-to-1).
+    """
+    rows, cols = P.shape
+    if n_batches is None:
+        n_batches = max(1, rows // cols)
+    batch_size = max(cols, rows // n_batches)
+    
+    result = [0] * rows
+    survival = np.ones(cols, dtype=np.float64)
+    rng = np.random.default_rng(20260202)
+    row_order = rng.permutation(rows)
+    
+    idx = 0
+    while idx < rows:
+        batch = row_order[idx:idx + batch_size]
+        nb = len(batch)
+        # 加权边际增益 = P * v * survival (真正毁伤的边际)
+        scores = P[batch] * v[np.newaxis, :] * survival[np.newaxis, :]
+        row_ind, col_ind = linear_sum_assignment(-scores)
+        
+        # 分配 (row_ind 是 batch 内 index, 转全局)
+        assigned_cols = set()
+        for li, c in zip(row_ind, col_ind):
+            gi = int(batch[li])
+            c = int(c)
+            if c not in assigned_cols:
+                result[gi] = c
+                assigned_cols.add(c)
+        
+        # batch 里没分到的行 → argmax 贪心 (考虑 survival)
+        for li, gi in enumerate(batch):
+            if li not in set(row_ind):
+                gains = v * survival * P[gi]
+                j = int(np.argmax(gains))
+                result[int(gi)] = j
+        
+        # 更新 survival
+        for gi in batch:
+            j = result[int(gi)]
+            survival[j] *= (1.0 - min(P[int(gi), j], 1.0 - _EPS))
+        
+        idx += batch_size
+    
+    return result
+
+
+def _greedy_deterministic(P, v):
+    """★ 确定性边际贪心 (纯最优, 无随机).
+    
+    每行挑 v_j * survival_j * P_ij 最大的 j, 
+    更新 survival_j *= (1 - P_ij).
+    
+    和 GRASP 的区别: GRASP 随机化 alpha=0.3 (挑 top-30%), 
+    这个纯挑最优 — 确定性, 完全可复现, 真正毁伤最优近似。
+    
+    在 conflict/compete 场景 Hungarian plateaus 很早, 
+    这个可能爬到不同 basin (因为不强制 1-to-1).
+    """
+    rows, cols = P.shape
+    survival = np.ones(cols, dtype=np.float64)
+    result = [0] * rows
+    # 按什么顺序? argmax v*P 的行先 (高权重行优先)
+    order = np.argsort(-(P * v[np.newaxis, :]).max(axis=1))
+    for i in order:
+        gains = v * survival * P[i]
+        j = int(np.argmax(gains))
+        result[int(i)] = j
+        survival[j] *= (1.0 - min(P[int(i), j], 1.0 - _EPS))
+    return result
+
+
+def _random_repaired(P, v, rng_seed=20260101):
+    """★ 完全随机 + 一遍 1-opt repair.
+    
+    起点和 Hungarian / 贪心 **完全不重叠** —
+    物理断开超立方体上所有已探索的 basin.
+    
+    repair: 每行扫全 cols, 挑当前 survival 下
+    v_j * survival_j * P_ij 最大的 j — 局部最优近似.
+    """
+    rows, cols = P.shape
+    rng = np.random.default_rng(rng_seed)
+    result = [int(rng.integers(cols)) for _ in range(rows)]
+    # 一遍 repair
+    survival = np.ones(cols, dtype=np.float64)
+    for i in range(rows):
+        j = result[i]
+        survival[j] *= (1.0 - min(P[i, j], 1.0 - _EPS))
+    # 逆 survival 以便先撤销再重算
+    for i in range(rows):
+        j = result[i]
+        p_old = min(P[i, j], 1.0 - _EPS)
+        # 撤销: survival[j] /= (1-p_old)
+        if 1.0 - p_old > _EPS:
+            survival[j] = min(1.0, survival[j] / (1.0 - p_old))
+        # 找最好 j'
+        gains = v * survival * P[i]
+        j_new = int(np.argmax(gains))
+        result[i] = j_new
+        p_new = min(P[i, j_new], 1.0 - _EPS)
+        survival[j_new] *= (1.0 - p_new)
+    return result
+
+
 def _diversified_inits(P, v, n=5, seed=20261202):
     """构造 n 个多样化初始解（真正的多起点）。
-
-    5 种完全不同的初始化策略 → 5 个落在超立方体不同 basin 的解。
-    每个解独立跑 tabu，各自拥有独立 tabu 记忆 → 起点间连线被断开。
-
-    Strategy breakdown:
-      init[0] Hungarian (α=1.0)          ← P*v 线性最优
-      init[1] Hungarian (α=0.7 + noise)  ← 加权降 + 随机扰动
-      init[2] argmax P[i,:]              ← 纯概率贪心 (不看价值)
-      init[3] argmax P[i,:]*v            ← 价值加权贪心
-      init[4] greedy block-split          ← 分块 (前半看概率后半看价值)
+    
+    ★★★ 核心: **完全不用 Hungarian**! Hungarian 是 1-to-1 匹配, 
+    但目标分配是 1-to-many — 根本不考虑 survival 联动!
+    
+    新 5 种起点 (全考虑 survival 或完全随机):
+      init[0] 迭代 Hungarian (分批 + survival 更新) ← 最强确定性起点
+      init[1] 确定性边际贪心 (v*survival*P argmax)    ← 纯最优贪心
+      init[2] GRASP alpha=0.2 (低随机)               ← 近贪心随机化
+      init[3] GRASP alpha=0.5 (高随机)               ← 远贪心随机化
+      init[4] 完全随机 + repair                       ← 物理断开 basin
+    
+    每个解独立 tabu, 独立记忆 → 起点间搜索轨迹物理断开。
     """
     rng = np.random.default_rng(seed)
     rows, cols = P.shape
@@ -392,40 +515,27 @@ def _diversified_inits(P, v, n=5, seed=20261202):
         seen.add(h)
         return True
 
-    # ── init[0]: Hungarian 线性最优 ──
-    s0 = _hungarian_plus(P, v)
+    # ── init[0]: 迭代 Hungarian (分批 + survival 联动) ──
+    s0 = _iterative_hungarian(P, v)
     if _unique(s0): inits.append(s0)
 
-    # ── init[1]: Hungarian with noise (降权 + 随机扰动) ──
-    noise_mag = max(0.05, np.mean(P) * 0.3)
-    scores_noisy = P * v[np.newaxis, :] + rng.uniform(-noise_mag, noise_mag, P.shape)
-    row_ind, col_ind = linear_sum_assignment(-scores_noisy)
-    s1 = [0] * rows; assigned = set()
-    for r, c in zip(row_ind, col_ind):
-        s1[int(r)] = int(c); assigned.add(int(r))
-    for i in range(rows):
-        if i not in assigned:
-            s1[i] = int(np.argmax(scores_noisy[i]))
+    # ── init[1]: 确定性边际贪心 (纯 v*survival*P argmax) ──
+    s1 = _greedy_deterministic(P, v)
     if _unique(s1): inits.append(s1)
 
-    # ── init[2]: 纯概率贪心 ──
-    s2 = [int(np.argmax(P[i])) for i in range(rows)]
+    # ── init[2]: GRASP alpha=0.2 (低随机, 接近贪心) ──
+    s2 = _grasp_solution(P, v, rng, alpha=0.2)
     if _unique(s2): inits.append(s2)
 
-    # ── init[3]: 价值加权贪心 ──
-    s3 = [int(np.argmax(P[i] * v)) for i in range(rows)]
+    # ── init[3]: GRASP alpha=0.5 (高随机, 远离贪心) ──
+    s3 = _grasp_solution(P, v, rng, alpha=0.5)
     if _unique(s3): inits.append(s3)
 
-    # ── init[4]: 分块混合 ──
-    mid = rows // 2
-    s4 = [0] * rows
-    for i in range(mid):
-        s4[i] = int(np.argmax(P[i]))          # 前半: 概率优先
-    for i in range(mid, rows):
-        s4[i] = int(np.argmax(P[i] * v))      # 后半: 价值优先
+    # ── init[4]: 完全随机 + repair ──
+    s4 = _random_repaired(P, v, rng_seed=seed)
     if _unique(s4): inits.append(s4)
 
-    # 如果去重后不够 n，补随机 + repair
+    # 如果去重后不够 n，补随机
     while len(inits) < n:
         rand_assign = [int(rng.integers(cols)) for _ in range(rows)]
         if _unique(rand_assign):

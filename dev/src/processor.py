@@ -1,4 +1,4 @@
-"""
+﻿"""
 B05 processor v5 — LLM-coached reflective optimization (official-compliant).
 
 Official rule (2026-11): solutions MUST use LLM + agent reflection that
@@ -1233,8 +1233,7 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             # v23: 用 best_score (真实全量) 稳定时间判定 — 不用增量 cur_score!
             if EARLY_STOP_STABLE_S > 0 and stall > 100:
                 if (time.perf_counter() - best_stable_since) > EARLY_STOP_STABLE_S:
-                    print(f'  [early-stop] stall={stall}, stable_s={time.perf_counter()-best_stable_since:.2f}')
-                    break
+                                    break
             # ★ v20 Mobius Bisect — 已验证为死代码 (从 tabu 内部触发: 0 增益)
             # 根因: tabu 到 basin 边缘后, 任何随机扰动 + 子环 tabu 最终爬回.
             # v20 实证只在 "刚初始化 → bisect" 时有效 (+0.09%).
@@ -1396,8 +1395,7 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             obj.rebuild(cur)
             cur_score = obj.destroyed()
 
-    # DEBUG: obj.survival vs best list
-    print(f'  [tabu-debug] return: obj.destroyed()={obj.destroyed():.2f}  best_score={best_score:.2f}  _destroyed_value(best)={_destroyed_value(best, P, v):.2f}  cur_score(now)={cur_score:.2f}')
+    return best, best_score
     return best, best_score
 
 
@@ -2048,7 +2046,6 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     candidates: list[tuple[list[int], float]] = []
 
     _t_start = time.perf_counter()
-    print(f'  [v23-timing] reflect_loop start, budget={budget:.1f}s, deadline_in={deadline-_t_start:.1f}s')
 
     # ── Phase A: Hungarian 深度 tabu，但为 Phase B 的 LLM 反思预留时间 ──
     # 旧实现让 Phase A 用满整个 deadline，导致后面的 LLM 轮次永远不会执行。
@@ -2066,7 +2063,6 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     candidates = _add_candidate(candidates, best, best_score)
     phase_a_scores = [best_score]
     hun_score = best_score
-    print(f'  [v23-timing] Phase A done in {time.perf_counter()-_t_start:.2f}s  score={best_score:.2f}')
 
     # 选全局 best (目前只有 Hungarian)
     rounds.append({"round": 1, "phase": "A_hungarian_tabu",
@@ -2253,7 +2249,6 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
         )
 
     # ── Phase C: ILS polish — ★ 交替门控（快搜无门控 + 精调带门控） ──
-    print(f'  [v23-timing] Phase B done in {time.perf_counter()-_t_start:.2f}s')
     # v10: 每 3 轮 tabu，1 轮带门控（LLM 训练的 w/b），2 轮无门控快搜。
     # 这样既利用了门控引导收益，又不浪费每 tabu 迭代的 overhead。
     # ★ v23: 子预算自适应 — 预算紧 (<15s) 时不分子预算, 让 early stop 自然生效
@@ -2289,7 +2284,6 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
             best, best_score = loc, loc_score
 
     # ── Phase D: PR + ES — θ controls execution order ───────────────────
-    print(f'  [v23-timing] Phase C done in {time.perf_counter()-_t_start:.2f}s')
     phase_order = theta.get("phase_order", "PR_then_ES")
     _d_rem = deadline - time.perf_counter()
     _d_sub_budget = min(3.0, max(0.8, _d_rem * 0.4))
@@ -2332,13 +2326,11 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     if candidates:
         # ★ v23: 用 best 变量 (全程跟踪最优), 不要从 candidates 重选!
         # candidates 只存前 6 个, Phase A 的冠军可能被 Phase B/C 的次解挤掉
-        print(f'  [v23-timing] BEFORE final_selection: best_score={best_score:.2f}  best[0]={best[0]}  candidates_count={len(candidates)}  destroyed_check={_destroyed_value(best, P, v):.2f}')
-        best_score = _destroyed_value(best, P, v)
+            best_score = _destroyed_value(best, P, v)
     else:
         best_score = _destroyed_value(best, P, v)
     rounds.append({"round": len(rounds) + 1, "phase": "final_selection",
                    "score": round(best_score, 2), "delta_vs_best": 0.0})
-    print(f'  [v23-timing] Phase D+END total={time.perf_counter()-_t_start:.2f}s')
     return best, best_score, rounds
 
 
@@ -2449,3 +2441,6 @@ def process(scene, mode):
             raise ValueError(f"processor returned invalid assignment {value!r}")
         cleaned.append(index)
     return cleaned
+
+
+

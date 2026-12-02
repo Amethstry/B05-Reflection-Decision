@@ -2228,6 +2228,88 @@ def _add_candidate(cands, sol, score, max_n=6):
     return cands[:max_n]
 
 
+# ──────────────────────────────────────────────────────────────────────
+# ★ v25: ReEvo-style evolutionary reflection helpers
+# ──────────────────────────────────────────────────────────────────────
+
+def _crossover_rowwise(parent_a, parent_b, rng):
+    """Row-wise uniform crossover — each row 50% chance from A or B."""
+    mask = rng.random(len(parent_a)) < 0.5
+    return np.where(mask, np.asarray(parent_a), np.asarray(parent_b)).tolist()
+
+
+def _diversity_score(sol, pool):
+    """Mean Hamming distance to all pool members — higher = more diverse."""
+    if not pool:
+        return 0.0
+    arr = np.asarray(sol)
+    dists = [np.mean(arr != np.asarray(p)) for p, _ in pool]
+    return float(np.mean(dists))
+
+
+def _select_parents_tournament(pool, rng):
+    """Tournament select 2 parents: best-score + most-diverse."""
+    if len(pool) < 2:
+        return pool[0][0], pool[0][0]
+    k = min(4, len(pool))
+    idx = rng.choice(len(pool), k, replace=False)
+    cands = [pool[i] for i in idx]
+    best_score = max(cands, key=lambda x: x[1])
+    best_div = max(cands, key=lambda x: _diversity_score(x[0], pool))
+    if best_score is best_div:
+        rest = [c for c in cands if c is not best_score]
+        if rest:
+            best_div = max(rest, key=lambda x: _diversity_score(x[0], pool))
+    return best_score[0], best_div[0]
+
+
+class _FailureMemory:
+    """REMO-style 'mistake notebook' — tracks what restart directions failed."""
+    def __init__(self, max_records=20):
+        self.records = []
+        self.max_records = max_records
+
+    def record(self, restart_focus, loc_score, best_score, ruined_frac, note=""):
+        """Record a restart attempt. Returns True if this focus is a known failure."""
+        focus_key = tuple(sorted(int(t) for t in restart_focus if 0 <= int(t) < 2**30))
+        delta = loc_score - best_score
+        entry = {
+            "focus": focus_key[:8],          # 前 8 个 target 作为 key
+            "delta": round(delta, 3),
+            "ruin_frac": round(ruined_frac, 3),
+            "focus_size": len(focus_key),
+            "note": note,
+        }
+        self.records.append(entry)
+        if len(self.records) > self.max_records:
+            self.records = self.records[-self.max_records:]
+
+    def is_known_failure(self, restart_focus, best_score, threshold=-0.002):
+        """Check if this restart direction consistently underperforms."""
+        if len(self.records) < 2:
+            return False
+        focus_key = tuple(sorted(int(t) for t in restart_focus if 0 <= int(t) < 2**30))
+        hits = [r for r in self.records[:-1]
+                if r["focus_size"] > 0 and len(focus_key) > 0
+                and len(set(r["focus"]) & set(focus_key)) >= max(2, min(3, len(focus_key) // 2))]
+        if not hits:
+            return False
+        avg_delta = np.mean([h["delta"] for h in hits])
+        return avg_delta < threshold
+
+    def recent_summary(self, n=5):
+        """Summarize recent outcomes for LLM context."""
+        recent = self.records[-n:]
+        if not recent:
+            return ""
+        lines = []
+        for r in recent:
+            label = "✗" if r["delta"] < -0.001 else ("✓" if r["delta"] > 0.001 else "~")
+            focus_preview = f"focus{list(r['focus'][:3])}" if r["focus"] else "grasp"
+            lines.append(f"  {label} {focus_preview} Δ={r['delta']:+.4f} ruin={r['ruin_frac']}")
+        return "\n".join(lines)
+
+
 def _reflect_loop(P, v, inits, budget, scene_name, client):
     """
     v8 Reflective optimization loop with LLM-as-controller (θ embedding).
@@ -2325,34 +2407,39 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                    "n_candidates": len(candidates)})
 
 
-    # ★ v24: LLM 跳跃方向指导
-    # 不再调 θ/gating (全关), LLM 直接指导搜索方向!
-    # ★ v24.3 砍 Phase A½ LLM audit — fake 拖慢 2s, 真实也没证明有收益
+    # ★ v25: ReEvo-style evolutionary reflection loop
+    # - Elite pool (candidates, max 6) = Resende 2023 GRASP+PR elite set
+    # - REMO failure memory: skip known-bad restart directions
+    # - Multi-start tabu: GRASP + LLM-guided restart until Phase B budget exhausted
     prev_advice = exp.get("advice") if exp and isinstance(exp, dict) else None
-    try:
-        max_rounds = int(os.environ.get("PROCESSOR_MAX_REFLECTION_ROUNDS", "1"))
-    except ValueError:
-        max_rounds = 1
-    max_rounds = max(1, min(2, max_rounds))
+    failure_mem = _FailureMemory()
+    r_loop = 2
+    phase_b_max_s = float(os.environ.get("PROCESSOR_PHASE_B_MAX_S", "3"))
+    phase_b_deadline = min(deadline, time.perf_counter() + phase_b_max_s)
+    stagnation = 0
 
-    # ── v24 Phase B: LLM 方向驱动的定向重启 ──
-    # ★ v24.3: 砍 other_start_idx 扫描 — init[1..4] Hungarian noisy/argmax
-    # score 只有 3500~4400, 比 Phase A best 4930 差远了, 扫它们纯浪费!
-    # 直接跳过, Phase B 只做 LLM 引导的 restart
-    for r in range(2, 2 + max_rounds):
-        if time.perf_counter() >= deadline - 1.5:
+    while time.perf_counter() < min(deadline - 1.5, phase_b_deadline):
+        remaining = min(deadline, phase_b_deadline) - time.perf_counter()
+        if remaining < 1.8:
             break
-        remaining = deadline - time.perf_counter()
 
+        # stagnation: 3+ rounds no improvement → break
+        if stagnation >= 3 and r_loop >= 3:
+            break
+
+        # ── Short-term reflection (LLM) ──
         diag = _diagnose(best, P, v)
+        fm_summary = failure_mem.recent_summary(n=5)
+
         advice = None
         try:
             advice = client.complete(
                 "processor_reflection", _REFLECT_INSTRUCTIONS,
                 {"scene": scene_name, "diagnostics": diag, "history": rounds,
-                 "previous_advice": prev_advice},
+                 "previous_advice": prev_advice,
+                 "failure_memory": fm_summary},
                 _ADVICE_SCHEMA,
-                budget=max(5.0, min(15.0, remaining - 1.0)),
+                budget=max(3.0, min(10.0, remaining - 1.0)),
             )
         except Exception as exc:
             advice = {"strategy": "guided_ruin",
@@ -2360,61 +2447,71 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
                       "restart_focus": [], "restart_ruin_frac": 0.10}
         prev_advice = advice
 
-        # ★ v24 核心: LLM 直接给 restart 方向!
         strat = advice.get("strategy", "guided_ruin")
         llm_focus = advice.get("restart_focus") or advice.get("focus_targets", [])
         llm_frac = advice.get("restart_ruin_frac") or advice.get("ruin_fraction", 0.10)
 
         if strat == "keep_current":
-            break  # LLM 说不用重启了
+            break
 
+        # REMO failure memory — skip known-bad restart directions
+        if failure_mem.is_known_failure(llm_focus, best_score):
+            strat = "grasp_restart"
+            llm_focus = []
+
+        # ── Pick start: GRASP or LLM-guided restart ──
         if strat == "grasp_restart" or not llm_focus:
             start = _grasp_solution(P, v, rng,
-                                    alpha=float(advice.get("grasp_alpha", 0.3)))
+                                    alpha=float(advice.get("grasp_alpha", rng.uniform(0.15, 0.45))))
         else:
-            # ★ v24 Coupling A+D: LLM focus + surrogate gradient hints
             focus_set = set(int(t) for t in llm_focus
                             if isinstance(t, (int, float)) and 0 <= int(t) < P.shape[1])
             frac = float(np.clip(llm_frac, 0.05, 0.25))
 
-            # ★ v24: 算 surrogate gradient → 给每个 focus_col 的 top 攻击行
             grad_top_hint = None
             try:
                 grad = _compute_surrogate_gradient(best, P, v)
                 grad_top_hint = {}
                 for tgt in focus_set:
-                    # 哪些行换去 tgt 的净增益最高? (top 5 行)
                     col_grad = grad[:, tgt]
                     valid = col_grad[np.isfinite(col_grad)]
                     if len(valid) > 0:
                         top_rows = np.argsort(-np.nan_to_num(valid))[:5]
-                        # top_rows 是在 valid 里的 index, 需要映射回原始行号
                         finite_mask = np.isfinite(col_grad)
                         all_rows = np.arange(P.shape[0])[finite_mask]
                         grad_top_hint[tgt] = all_rows[top_rows].tolist()
             except Exception:
-                pass  # fallback: 不用 grad hints
+                pass
 
             start = _llm_guided_restart(best, P, v, rng, focus_set, frac,
                                         grad_top_hint=grad_top_hint)
 
-        restart_dl = min(deadline, time.perf_counter() + 1.0)  # ★ v24.3: 硬 1s 上限
-        loc, loc_score = _tabu_search(start, P, v, restart_dl,
+        # ── tabu polish (0.8s) ──
+        sub_dl = min(deadline, time.perf_counter() + 0.8)
+        loc, loc_score = _tabu_search(start, P, v, sub_dl,
                                        theta=None, gating=None)
         candidates = _add_candidate(candidates, loc, loc_score)
 
-        entry = {"round": r, "phase": "B_LLM_directed_restart",
+        # ── failure memory + update best ──
+        failure_mem.record(llm_focus, loc_score, best_score, llm_frac, note=strat)
+
+        if loc_score > best_score + 1e-12:
+            best, best_score = loc, loc_score
+            _EXPERIENCE[(P.shape[0], P.shape[1])] = {"advice": advice}
+            stagnation = 0
+        else:
+            stagnation += 1
+
+        entry = {"round": r_loop, "phase": "B_multi_start",
                  "score": round(loc_score, 2),
                  "delta_vs_best": round(loc_score - best_score, 2),
                  "strategy": strat,
                  "restart_focus": list(llm_focus)[:5],
                  "restart_ruin_frac": round(float(llm_frac), 3),
+                 "elite_n": len(candidates),
                  "reasoning": advice.get("reasoning", "")}
         rounds.append(entry)
-
-        if loc_score > best_score + 1e-12:
-            best, best_score = loc, loc_score
-            _EXPERIENCE[(P.shape[0], P.shape[1])] = {"advice": advice}
+        r_loop += 1
 
     # ★ v24: Phase C/D 全部砍掉! 省时间给 Phase A/B
     # final_selection: 直接用 best 变量 (v23 修复: candidates max_n=6 会挤掉 Phase A 冠军)

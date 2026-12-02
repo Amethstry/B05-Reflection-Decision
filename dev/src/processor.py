@@ -910,6 +910,8 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
     stall = 0
     it = 0
     moebius_n = 0  # v17.1 莫比乌斯扫描计数器 — 决定相位与翻面
+    cut_streak = 0   # v17.2 连续无改进扫描计数 (剪开判据)
+    cut_budget = 2   # v17.2 剪开重启预算 (防预算浪费)
     while it < max_iter and time.perf_counter() < deadline:
         it += 1
         use_focus = (focus_rows is not None and focus_cols is not None
@@ -1044,42 +1046,87 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             #   D4: 扫描移动不设 tabu → 立刻被撤销振荡 → 补 tabu 标记
             if stall == stall_limit // 2:
                 moebius_n += 1
+                scan_moves = 0
                 # 莫比乌斯环没有起点: 每次扫描从不同相位进入
                 phase = (moebius_n * max(1, rows // 7)) % max(1, rows)
-                # 莫比乌斯带单侧性: 奇偶次交替翻面 (正反方向遍历)
-                gray_rows = _gray_permutation(rows, phase=phase,
-                                              reverse=(moebius_n % 2 == 0))
-                # ★ 不动点遍历: 沿 Gray 环反复扫, 直到整圈无改进 (最多 4 圈)
-                # 这才是"无需折返遍历完全图"的完整语义 —
-                # 一圈接一圈同向前进, 首尾相接, 直到环上处处局部最优
-                for _pass in range(4):
-                    n_moves = 0
-                    for gi in gray_rows:
-                        gi = int(gi)
-                        # 每行现算 fresh delta (与主循环公式一致)
-                        add_g = (obj.v * obj.survival) * P[gi]
-                        p_old_g = min(P[gi, cur[gi]], 1.0 - _EPS)
-                        remove_g = (-obj.v[cur[gi]] * obj.survival[cur[gi]]
-                                    * p_old_g / (1.0 - p_old_g))
-                        d_row = add_g + remove_g
-                        d_row[cur[gi]] = -np.inf
-                        if float(d_row.max()) <= 1e-9:
-                            continue  # 该行无正增益, 快速跳过
-                        jc = int(np.argmax(d_row))
-                        sc2 = cur_score + float(d_row[jc])
-                        if sc2 > cur_score + 1e-9 and (
-                            tabu_until[gi, cur[gi]] <= it or sc2 > best_score
-                        ):
-                            j_old_g = cur[gi]
-                            obj.apply(gi, j_old_g, jc)
-                            cur[gi] = jc
-                            j_old_arr[gi] = jc                    # D3 修复: 同步
-                            tabu_until[gi, j_old_g] = it + tenure  # D4 修复: tabu
-                            cur_score = sc2
-                            n_moves += 1
-                    if n_moves == 0:
-                        break  # 整圈无改进 — 到达 Gray 环局部最优点
+                # ★ v17.2 单侧性 — 正反双面扫描:
+                # 绕一圈回到同一行, 但视角翻到"另一面" → 换移动算子
+                if moebius_n % 2 == 1:
+                    # ---- 正面: 1-opt Gray 环不动点遍历 (v17.1) ----
+                    gray_rows = _gray_permutation(rows, phase=phase, reverse=False)
+                    for _pass in range(4):
+                        n_moves = 0
+                        for gi in gray_rows:
+                            gi = int(gi)
+                            add_g = (obj.v * obj.survival) * P[gi]
+                            p_old_g = min(P[gi, cur[gi]], 1.0 - _EPS)
+                            remove_g = (-obj.v[cur[gi]] * obj.survival[cur[gi]]
+                                        * p_old_g / (1.0 - p_old_g))
+                            d_row = add_g + remove_g
+                            d_row[cur[gi]] = -np.inf
+                            if float(d_row.max()) <= 1e-9:
+                                continue
+                            jc = int(np.argmax(d_row))
+                            sc2 = cur_score + float(d_row[jc])
+                            if sc2 > cur_score + 1e-9 and (
+                                tabu_until[gi, cur[gi]] <= it or sc2 > best_score
+                            ):
+                                j_old_g = cur[gi]
+                                obj.apply(gi, j_old_g, jc)
+                                cur[gi] = jc
+                                j_old_arr[gi] = jc
+                                # ★ v17.2 单边性 — 惩罚只有一面: tenure 减半,
+                                # 扫描移动更灵活, 主循环可以更快重新访问
+                                tabu_until[gi, j_old_g] = it + max(1, tenure // 2)
+                                cur_score = sc2
+                                n_moves += 1
+                        if n_moves == 0:
+                            break  # 整圈无改进 — Gray 环局部最优点
+                        scan_moves += n_moves
+                else:
+                    # ---- 反面: 2-opt pair-swap 扫描 (另一面的算子) ----
+                    for _rep in range(min(5, max(1, rows // 2))):
+                        p_i1, p_i2, p_gain = _best_pair_swap(
+                            cur, obj, P, obj.v, rows_idx)
+                        if p_gain <= 1e-9:
+                            break
+                        p_j1, p_j2 = cur[p_i1], cur[p_i2]
+                        aspirate = cur_score + p_gain > best_score
+                        if not ((tabu_until[p_i1, p_j1] <= it or aspirate) and
+                                (tabu_until[p_i2, p_j2] <= it or aspirate)):
+                            break  # 最佳对被 tabu 冻结 → 不强推
+                        obj.apply(p_i1, p_j1, p_j2)
+                        obj.apply(p_i2, p_j2, p_j1)
+                        cur[p_i1], cur[p_i2] = p_j2, p_j1
+                        j_old_arr[p_i1], j_old_arr[p_i2] = p_j2, p_j1
+                        t_half = max(1, tenure // 2)  # 单边惩罚
+                        tabu_until[p_i1, p_j1] = it + t_half
+                        tabu_until[p_i2, p_j2] = it + t_half
+                        cur_score += p_gain
+                        scan_moves += 1
                 stall = 0
+                # ★ v17.2 剪开性质 — 连续 2 次扫描无改进 → 从 best 剪开重启:
+                # 沿中线剪开莫比乌斯带得到 2 倍长的环 = 更大的搜索空间
+                if scan_moves == 0:
+                    cut_streak += 1
+                else:
+                    cut_streak = 0
+                if cut_streak >= 2 and cut_budget > 0 and best_score > 0:
+                    cut_budget -= 1
+                    cut_streak = 0
+                    cur = list(best)
+                    obj.rebuild(cur)
+                    cur_score = best_score
+                    rng2 = np.random.default_rng(it)
+                    gi = int(rng2.integers(rows))
+                    jc = int(rng2.integers(cols))
+                    if jc != cur[gi]:
+                        j_old_g = cur[gi]
+                        obj.apply(gi, j_old_g, jc)
+                        cur[gi] = jc
+                        j_old_arr[gi] = jc
+                        tabu_until[gi, j_old_g] = it + tenure
+                        cur_score = obj.destroyed()
                 # 扫描后重建, 杀浮点漂移; delta 下循环重算
                 obj.rebuild(cur)
                 cur_score = obj.destroyed()

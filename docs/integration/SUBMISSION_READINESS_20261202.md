@@ -11,9 +11,11 @@
 
 ## 2. 代码包
 
-- 临时文件：`tmp/integration_processor_20261202_1027/submission/B05_代码_20261202.zip`
-- 大小：64,918 bytes
-- SHA-256：`e32fd0e6b59a419180797fac491c86fbe33f85dbf2207b6981e66d246bb3baeb`
+评分优化（norethink 基线 + 20 秒/2 轮提交 profile）见 [评分导向的算法优化记录](ALGORITHM_OPTIMIZATION_20261202.md)。
+
+- 临时文件：`tmp/integration_processor_20261202_1027/submission/B05_代码_20261202_v2.zip`
+- 大小：65,536 bytes
+- SHA-256：`22dca49d279cae93e072152cf90fcbd42d12386f87c46c9fa8d8db4bf38c1982`
 - `check_submission.check_code`：**0 个问题**
 - 根目录：`Dockerfile`、`run.sh`、`requirements.txt`、`README.md`、`.dockerignore`
 - 源码：`src/` 下 8 个模块，含 `processor.py`

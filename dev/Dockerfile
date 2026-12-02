@@ -20,6 +20,11 @@ WORKDIR /app/program/solution
 # 数据挂载点
 ENV DATA_ROOT=/input
 
+# Score profile: two reflection rounds with a 20s per-scene budget.
+# The code defaults stay at three rounds / 30s and can be restored by env.
+ENV PROCESSOR_RETHINK_BUDGET_S=20
+ENV PROCESSOR_MAX_REFLECTION_ROUNDS=2
+
 # 入口：run.sh 里调用选手代码，可传参覆盖
 ENTRYPOINT ["/app/program/solution/run.sh"]
 CMD ["--task", "all"]

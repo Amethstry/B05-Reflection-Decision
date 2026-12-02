@@ -165,12 +165,42 @@ class TeamIntegrationTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "same blind review protocol"):
             score_benchmark.score(trial["initial"], older, trial["with_history"], trial["answers"])
 
+    def test_feedback_matches_trimmed_answer_ids_and_keeps_partial_answers(self):
+        self.work.mkdir()
+        inputs = self.work / "inputs"
+        inputs.mkdir()
+        write_json(inputs / "benchmark.json", {
+            "domain": "answer-id-fixture",
+            "labels": LABELS,
+            "cases": [CASE | {"id": " ticket "}, CASE | {"id": "unlabeled"}],
+        })
+        answers = inputs / "answers.json"
+        self.assertEqual(reflection.load_answers(answers, LABELS), {})
+        write_json(answers, {" ticket ": "B"})
+        output = self.work / "output"
+        reflection.run(
+            inputs, output, self.work / "knowledge.sqlite3", review_rounds=1,
+            use_history=False, in_process_model=ScriptedModel(["A", "B", "A", "A"]),
+        )
+        labeled, unlabeled = scene_io.read_json(output / "rethink" / RESULT)["cases"]
+        self.assertEqual((labeled["id"], labeled["expected_label"], labeled["label"]), ("ticket", "B", "B"))
+        self.assertTrue(labeled["feedback_available"])
+        self.assertEqual(labeled["knowledge"]["status"], "verified")
+        self.assertFalse(unlabeled["feedback_available"])
+
+        duplicate = self.work / "duplicate_answers.json"
+        write_json(duplicate, {"ticket": "B", " ticket ": "B"})
+        with self.assertRaisesRegex(ValueError, "Duplicate answer case ID 'ticket'"):
+            reflection.load_answers(duplicate, LABELS)
+
     def test_offline_cli_reads_frozen_answers_after_all_arm_files(self):
         paths = run_blind_trial(self.work)
+        answers = self.work / "padded_answers.json"
+        write_json(answers, {f" {case_id} ": label for case_id, label in scene_io.read_json(paths["answers"]).items()})
         output = self.work / "verified_score.json"
         base = [
             "--initial", str(paths["initial"]), "--without-history", str(paths["without_history"]),
-            "--with-history", str(paths["with_history"]), "--answers", str(paths["answers"]),
+            "--with-history", str(paths["with_history"]), "--answers", str(answers),
             "--output", str(output),
         ]
         missing = self.work / "missing_guarded.json"
@@ -178,7 +208,7 @@ class TeamIntegrationTests(unittest.TestCase):
             with self.assertRaises(SystemExit) as error:
                 score_benchmark.main([*base, "--guarded", str(missing)])
         self.assertEqual(error.exception.code, 1)
-        self.assertNotIn(paths["answers"], [call.args[0] for call in reader.call_args_list])
+        self.assertNotIn(answers, [call.args[0] for call in reader.call_args_list])
         self.assertFalse(output.exists())
 
         guarded = [*base, "--guarded", str(paths["guarded"]), "--answers-sha256"]
@@ -189,7 +219,7 @@ class TeamIntegrationTests(unittest.TestCase):
         self.assertIn("SHA-256 does not match", stderr.getvalue())
         self.assertFalse(output.exists())
 
-        digest = hashlib.sha256(paths["answers"].read_bytes()).hexdigest()
+        digest = hashlib.sha256(answers.read_bytes()).hexdigest()
         self.assertEqual(score_benchmark.main([*guarded, digest]), 0)
         result = scene_io.read_json(output)
         self.assertEqual(result.pop("reference_sha256"), digest)

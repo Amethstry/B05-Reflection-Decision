@@ -104,7 +104,8 @@ def score(
     initial_cases = index_cases(initial, "initial")
     digest = reflection.fingerprint(initial)
 
-    if not isinstance(answers, dict) or any(answers.get(case_id) not in initial["labels"] for case_id in initial_cases):
+    answers = reflection.normalize_answer_ids(answers)
+    if any(answers.get(case_id) not in initial["labels"] for case_id in initial_cases):
         raise ValueError("The reference file must provide an allowed label for every evaluation case.")
     if (
         without_history.get("review_round_limit") != with_history.get("review_round_limit")

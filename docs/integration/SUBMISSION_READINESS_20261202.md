@@ -42,7 +42,7 @@
 第一版方案包：
 
 - 文件：`tmp/integration_processor_20261202_1027/submission_final/知行智策队_方案.zip`
-- SHA-256：`E967CEF0390A2445CAB3D3C4C163F7D0B77117AC1174683D93AEBED8E428A69D`
+- SHA-256：`5F967B1BEC8877027AD31658531FF959DA8032160B78E347892F376C1A1602F3`
 - 结构：`知行智策队_Scene/` 2 份 JSON、红蓝对抗场景描述 PDF、反思式决策解决方案 PDF、答辩 PPTX
 - `check_materials`：通过
 - 注意：解决方案 PDF 和答辩 PPTX 仍是草案，专家评分可能一般；第一版用于打通提交链路，冲分前应替换为最终稿。

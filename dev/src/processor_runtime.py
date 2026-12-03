@@ -6,13 +6,14 @@
 它只提供运行计时、时间预算、结构化日志、配置读取这四件通用工程能力，
 由 processor.py（王浩然负责）调用，双方通过 RunContext 这一入口对象协作。
 
-依赖：全部使用 Python 标准库（time / json / os / dataclasses / typing / contextlib）。
+依赖：全部使用 Python 标准库（time / json / math / os / dataclasses / typing / contextlib）。
 不得新增第三方依赖，也不得修改本模块来配合算法目标变更。
 """
 
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 from contextlib import contextmanager
@@ -94,8 +95,8 @@ class TimeBudget:
     """跟踪总预算 + 已用时间。checkpoint() 只报告、不中断。"""
 
     def __init__(self, total_seconds: Optional[float], stopwatch: Stopwatch) -> None:
-        if total_seconds is not None and total_seconds <= 0:
-            raise ValueError(f"total_seconds 必须为正数或 None，收到 {total_seconds!r}")
+        if total_seconds is not None and (not math.isfinite(total_seconds) or total_seconds <= 0):
+            raise ValueError(f"total_seconds 必须为有限正数或 None，收到 {total_seconds!r}")
         self._total = total_seconds
         self._sw = stopwatch
 
@@ -111,8 +112,8 @@ class TimeBudget:
         )
 
     def resize(self, new_total: Optional[float]) -> None:
-        if new_total is not None and new_total <= 0:
-            raise ValueError(f"new_total 必须为正数或 None，收到 {new_total!r}")
+        if new_total is not None and (not math.isfinite(new_total) or new_total <= 0):
+            raise ValueError(f"new_total 必须为有限正数或 None，收到 {new_total!r}")
         self._total = new_total
 
     @property
@@ -150,7 +151,8 @@ class StructuredLogger:
             "phase": str(phase),
             "scene_id": self._scene_id,
         }
-        payload.update(kwargs)
+        for key, value in kwargs.items():
+            payload.setdefault(key, value)
         self._write(payload)
 
     def info(self, event: str, phase: str = "-", **kwargs: Any) -> None:
@@ -186,7 +188,7 @@ CONFIG_TYPE_MAP: Dict[str, Any] = {
 
 
 class ConfigLoader:
-    """按 env > file > override_dict > default 优先级加载配置。"""
+    """按 env > override_dict > file > default 优先级加载配置。"""
 
     ENV_PREFIX = "B05_RT_"
 
@@ -266,7 +268,7 @@ class RunContext:
             output_path=self.config.get("log_path"),
             scene_id=self.config.get("scene_id", "unknown_scene"),
         )
-        self.log.info("run_context_init", phase="bootstrap", config_snapshot=self.config.all, warnings=self.config.warnings)
+        self.log.info("run_context_init", phase="bootstrap", warnings=self.config.warnings)
 
     def budget_ok(self) -> bool:
         status = self.budget.checkpoint()

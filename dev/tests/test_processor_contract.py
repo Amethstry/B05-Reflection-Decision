@@ -9,7 +9,7 @@ from pathlib import Path
 _HERE = Path(__file__).resolve().parent
 _WORKSPACE = _HERE.parent.parent
 sys.path.insert(0, str(_HERE))
-sys.path.insert(0, str(_WORKSPACE / "B05-Reflection-Decision" / "dev" / "src"))
+sys.path.insert(0, str(_WORKSPACE / "dev" / "src"))
 
 from processor_test_fixtures import (
     load_scene_dict, load_scene_object, load_all_scene_objects,

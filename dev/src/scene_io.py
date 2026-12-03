@@ -1,7 +1,9 @@
 """Read and validate B05 scenes, and publish complete result files."""
 
+import hashlib
 import json
 import math
+import os
 import re
 import tempfile
 from collections.abc import Callable
@@ -35,13 +37,14 @@ def unique_object(pairs):
     return obj
 
 
-def read_json(path):
-    """Read a UTF-8 JSON file with unambiguous object keys."""
+def read_json(path, *, expected_sha256: str | None = None):
+    """Read unambiguous UTF-8 JSON and optionally verify the bytes being parsed."""
+    raw = path.read_bytes() if expected_sha256 is not None else None
+    if raw is not None and hashlib.sha256(raw).hexdigest() != expected_sha256:
+        raise ValueError(f"{path}: SHA-256 does not match the frozen input.")
     try:
-        with path.open(encoding="utf-8") as stream:
-            return json.load(
-                stream, parse_constant=reject_json_constant, object_pairs_hook=unique_object
-            )
+        text = raw.decode("utf-8") if raw is not None else path.read_text(encoding="utf-8")
+        return json.loads(text, parse_constant=reject_json_constant, object_pairs_hook=unique_object)
     except (ValueError, RecursionError) as exc:
         raise ValueError(f"{path}: invalid JSON ({exc})") from exc
 
@@ -84,8 +87,8 @@ def load_scenes(data_root: Path) -> list[Scene]:
     return [load_scene(path) for path in paths]
 
 
-def check_result(result, length):
-    """Check the output structure without assigning meaning to indices."""
+def check_result(result, length, columns=None):
+    """Check the output structure; official indices are 1..columns."""
     if not isinstance(result, dict) or result.keys() != {"results"}:
         raise ValueError("result must be an object with only the 'results' field")
     values = result["results"]
@@ -93,6 +96,8 @@ def check_result(result, length):
         raise ValueError(f"results must be an array of length {length}")
     if any(type(value) is not int for value in values):
         raise ValueError("results entries must be integers")
+    if columns is not None and any(value < 1 or value > columns for value in values):
+        raise ValueError(f"results entries must be in 1..{columns}")
 
 
 def check_output_dir(data_root: Path, out_dir: Path) -> None:
@@ -103,6 +108,33 @@ def check_output_dir(data_root: Path, out_dir: Path) -> None:
             raise NotADirectoryError(f"{out_dir}: output path is not a directory")
         if any(out_dir.iterdir()):
             raise ValueError(f"{out_dir}: output directory must be empty")
+
+
+def prepare_output_dir(data_root: Path, out_dir: Path) -> None:
+    """Validate and create the two result directories once for streaming output."""
+    check_output_dir(data_root, out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for mode in RESULT_DIRS:
+        (out_dir / mode).mkdir(exist_ok=True)
+
+
+def write_scene_result(out_dir: Path, mode: str, name: str, payload: dict[str, object]) -> None:
+    """Publish one scene result atomically so the evaluator can see it immediately."""
+    target = out_dir / mode / name
+    if target.exists():
+        raise FileExistsError(f"{target}: result already exists")
+    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=".b05-", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(payload, stream, allow_nan=False, separators=(",", ":"))
+            stream.write("\n")
+        os.replace(temporary, target)
+    except Exception:
+        try:
+            os.unlink(temporary)
+        except OSError:
+            pass
+        raise
 
 
 def write_results(

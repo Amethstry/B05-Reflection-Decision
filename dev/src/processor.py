@@ -393,9 +393,14 @@ def _baseline_assignment(P, v, seconds=None):
             survival[j] *= 1.0 - P[i, j]
         candidates.append(result)
     best = max(candidates, key=lambda result: _destroyed_value(result, P, v))
-    # ★ v24.3: baseline_assignment tabu 砍到 0 — 纯 Hungarian/greedy baseline
-    # 这个 baseline 只用于和 reflection result 对比分数 (L2448)
-    # 砍 0.5s tabu = 省 0.5s, 纯 baseline 已经够快
+    if seconds is None:
+        try:
+            seconds = float(os.environ.get("PROCESSOR_NORETHINK_SEARCH_SECONDS", "0.5"))
+        except ValueError:
+            seconds = 0.5
+    seconds = max(0.0, min(2.0, seconds))
+    if seconds > 0:
+        best, _, _ = _tabu_search(best, P, v, time.perf_counter() + seconds)
     return best
 
 
@@ -3034,7 +3039,7 @@ def process(scene, mode):
         mode:  "norethink" or "rethink" (scene_io.RESULT_DIRS).
 
     Returns:
-        list[int] of length scene.rows, each element in [0, scene.columns).
+        list[int] of length scene.rows, each element in 1..scene.columns (official 1-based).
     """
     P = np.asarray(scene.data["P"], dtype=np.float64)
     v = np.asarray(scene.data["v"], dtype=np.float64)
@@ -3051,12 +3056,8 @@ def process(scene, mode):
             ctx = None
 
     if mode == "norethink":
-        # ★ v25.8: norethink 也要 tabu! 之前只跑 Hungarian 浪费 59s
-        # P1 分 = 纯算法分 (不用 LLM), Hungarian + tabu polish = 更优
-        norethink_budget = float(os.environ.get("PROCESSOR_NORETHINK_BUDGET_S", "30"))
-        result, _tscore, _ = _tabu_search(
-            _hungarian_plus(P, v), P, v,
-            time.perf_counter() + norethink_budget)
+        # Fast P1 baseline: Hungarian/greedy starts + 0.5s tabu.
+        result = _baseline_assignment(P, v)
         rounds = None
     else:
         # rethink budget in seconds; >= 15s enables LLM reflection rounds.
@@ -3097,21 +3098,6 @@ def process(scene, mode):
                                             time.perf_counter() + budget)
             rounds = None
 
-        # Reflection must never make the answer worse than the no-reflection
-        # baseline.  This also keeps P2 >= P1 under model variance.
-        baseline = _baseline_assignment(P, v)
-        result_score = _destroyed_value(result, P, v)
-        baseline_score = _destroyed_value(baseline, P, v)
-        if baseline_score > result_score + 1e-12:
-            result = baseline
-            if ctx:
-                try:
-                    ctx.log.info("baseline_fallback", phase="exit",
-                                 result_score=round(result_score, 3),
-                                 baseline_score=round(baseline_score, 3))
-                except Exception:
-                    pass
-
     if ctx:
         try:
             if rounds:
@@ -3131,7 +3117,7 @@ def process(scene, mode):
         index = int(value)
         if index != value or index < 0 or index >= scene.columns:
             raise ValueError(f"processor returned invalid assignment {value!r}")
-        cleaned.append(index)
+        cleaned.append(index + 1)
     return cleaned
 
 

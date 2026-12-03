@@ -48,30 +48,36 @@ def fixture_result(scene: scene_io.Scene, _mode: str) -> list[int]:
 
 
 def run_batch(data_root: Path, out_dir: Path, processor: Processor | None) -> None:
-    """Load the batch, then call the processor once per scene and output mode."""
+    """Process each scene and publish its two results immediately.
+
+    The official Q&A requires per-scene output as soon as that scene finishes;
+    waiting for the whole batch would hurt the time score.
+    """
     started = perf_counter()
     scenes = scene_io.load_scenes(data_root)
     logger.info("Validated %d scene files in %s (%.3fs).", len(scenes), data_root, perf_counter() - started)
     if processor is None:
         return
 
+    scene_io.prepare_output_dir(data_root, out_dir)
     started = perf_counter()
-    results = {}
+    published = 0
     for scene in scenes:
+        payloads = {}
         for mode in scene_io.RESULT_DIRS:
             try:
                 values = processor(scene, mode)
-                scene_io.check_result({"results": values}, scene.rows)
+                scene_io.check_result({"results": values}, scene.rows, scene.columns)
             except Exception as exc:
                 raise ProcessingError(f"{scene.name} [{mode}]: {exc}") from exc
-            results[mode, scene.name] = {"results": values.copy()}
-    logger.info("Prepared %d results (%.3fs).", len(results), perf_counter() - started)
-
-    started = perf_counter()
-    scene_io.write_results(data_root, out_dir, results)
+            payloads[mode] = {"results": values.copy()}
+        for mode in scene_io.RESULT_DIRS:
+            scene_io.write_scene_result(out_dir, mode, scene.name, payloads[mode])
+            published += 1
+        logger.info("Published %s (2 modes).", scene.name)
     logger.info(
-        "Wrote %d files to %s (%d each in norethink and rethink, %.3fs).",
-        len(results), out_dir, len(scenes), perf_counter() - started,
+        "Wrote %d files to %s (%.3fs streaming).",
+        published, out_dir, perf_counter() - started,
     )
 
 
@@ -90,6 +96,10 @@ def main(argv=None, *, processor: Processor | None = None) -> int:
     benchmark.add_argument("--blind", action="store_true", help="run without reference answers or knowledge writes")
     benchmark.add_argument("--initial-results", type=Path, help="reuse the blind initial-only results in review")
     benchmark.add_argument("--guard-review", action="store_true", help="require matching verified history for blind changes")
+    benchmark.add_argument(
+        "--guard-require-request-feature", action="store_true",
+        help="also require a single request: feature in the guarded match",
+    )
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument(
         "--fixture", dest="mode", action="store_const", const="fixture",
@@ -107,6 +117,8 @@ def main(argv=None, *, processor: Processor | None = None) -> int:
     logger.info("Run started: mode=%s task=%s test=%s.", args.mode, args.task, args.test)
     try:
         data_root = Path(os.environ.get("DATA_ROOT", "/input"))
+        if args.guard_require_request_feature and not args.guard_review:
+            raise ValueError("--guard-require-request-feature requires --guard-review.")
         if args.guard_review and args.task != reflection.TASK:
             raise ValueError("--guard-review is for the support-ticket benchmark.")
         if args.task == reflection.TASK:
@@ -117,7 +129,7 @@ def main(argv=None, *, processor: Processor | None = None) -> int:
                 review_rounds=args.review_rounds, use_history=not args.no_history,
                 simulated=args.simulated_gateway, time_budget=args.time_budget,
                 checkpoint=args.checkpoint, blind=args.blind, initial_results=args.initial_results,
-                guard_review=args.guard_review,
+                guard_review=args.guard_review, require_request_feature=args.guard_require_request_feature,
             )
             status = 0
             return status

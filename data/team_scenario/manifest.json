@@ -1,0 +1,34 @@
+{
+  "_comment": "B05 团队自主红蓝场景第一版。合成脱敏数据，不含真实装备参数；需队长确认后才能作为最终方案包。",
+  "team": "知行智策队",
+  "team_id": "T001624",
+  "version": "v1.0-draft",
+  "entries": [
+    {
+      "path": "data/team_scenario/team_scene_0_50_20.json",
+      "scenario_id": "B05-TEAM-20",
+      "title": "近岸低空蜂群拦截基线场景",
+      "rows": 50,
+      "columns": 20,
+      "p_min": 0.0553,
+      "p_max": 0.6855,
+      "v_min": 25.3,
+      "v_max": 88.01,
+      "sha256": "6ffe46db760e5bdead3b203d9f44f9b588a592ecbd7d58763234515439fee9ad",
+      "status": "草稿（团队自研合成场景）"
+    },
+    {
+      "path": "data/team_scenario/team_scene_1_40_30.json",
+      "scenario_id": "B05-TEAM-30",
+      "title": "干扰与增援条件下的动态场景",
+      "rows": 40,
+      "columns": 30,
+      "p_min": 0.02,
+      "p_max": 0.6848,
+      "v_min": 25.06,
+      "v_max": 92.28,
+      "sha256": "f2d527fcea72ace5badc5beb320c9ac2cd74982756f41d9b9f23acc34d5d2496",
+      "status": "草稿（团队自研合成场景）"
+    }
+  ]
+}

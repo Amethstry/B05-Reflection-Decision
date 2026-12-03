@@ -36,6 +36,7 @@ output/
 /tmp/guarded_*/
 /tmp/knowledge_applicability_*/
 /tmp/submission_preflight_*/
+/tmp/integration_processor_*/
 /tmp/baseline_round*/
 /tmp/docker_round*/
 /tmp/io_round*/
@@ -49,7 +50,6 @@ output/
 /data/selftest/
 /baselines/
 /Dockerfile
-/README.md
 /requirements.txt
 /run.sh
 /src/

@@ -9,8 +9,8 @@ from typing import Any, Dict, List, Optional
 
 _HERE = Path(__file__).resolve().parent
 _WORKSPACE = _HERE.parent.parent
-_B05_DEV_SRC = _WORKSPACE / "B05-Reflection-Decision" / "dev" / "src"
-_SELFTEST_DIR = _WORKSPACE / "extracted" / "selftest"
+_B05_DEV_SRC = _WORKSPACE / "dev" / "src"
+_SELFTEST_DIR = _WORKSPACE / "data" / "selftest"
 
 try:
     sys.path.insert(0, str(_B05_DEV_SRC))

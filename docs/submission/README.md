@@ -1,38 +1,28 @@
 # B05 官网提交包工作区
 
 队伍：**知行智策队**（编号 T001624）  
-版本：`v1.1`（按官方问答修正）  
+版本：`v1.2`（速度版，最终提交候选）  
 官方更新：[附件5 评分/数据说明](../integration/OFFICIAL_UPDATE_20261202.md)
 
 ## 当前状态
 
 已提交版本、本地验收包和可用于方案及答辩的运行证据见 [通用框架与验收证据](ENGINEERING_ACCEPTANCE_20261202.md)。
 
-**代码包：v1.1 已就绪（按官方问答修正）**
+**代码包：v1.3 已就绪（平衡版）**
 
-- `tmp/integration_processor_20261202_1027/submission_final_v11/知行智策队_代码_v1.1.zip`
-- SHA-256：`13207ced40a8ff23d0403a6b4b08e73c3a69d3589fb27f802e9c69e7540b6cbe`
+- `tmp/integration_processor_20261202_1027/submission_final_v13/知行智策队_代码_v1.3.zip`
+- SHA-256：`92bbdb5288ec4b1d8ea7fbe1c05a0894a2813b3fe432a4206fbe269a390b81e2`
 - `check_code`：0 个问题
+- v1.1 保留回滚：`submission_final_v11/知行智策队_代码_v1.1.zip`，SHA-256 `13207ced...`
 
-**文字/演示初稿：已生成**
+**技术方案：v1.2 最终版已生成**
 
-- `tmp/integration_processor_20261202_1027/submission_docs/B05_成果简介_V1.0_DRAFT.docx/.pdf`
-- `tmp/integration_processor_20261202_1027/submission_docs/B05_反思式决策解决方案_V0.1_DRAFT.docx/.pdf`
-- `tmp/integration_processor_20261202_1027/submission_docs/B05_答辩汇报片_V0.1_DRAFT.pptx/.pdf`
-- `tmp/integration_processor_20261202_1027/submission_docs/B05_红蓝对抗场景描述_V0.1_OUTLINE.docx/.pdf`
-
-这些文件已填入队名，但仍带“草案”标记，不能直接作为最终提交件。
-
-**方案包：最终版已生成**
-
-- `tmp/integration_processor_20261202_1027/submission_final/知行智策队_方案.zip`
-- SHA-256：`5F967B1BEC8877027AD31658531FF959DA8032160B78E347892F376C1A1602F3`
+- `tmp/integration_processor_20261202_1027/submission_final_v13_docs/知行智策队_方案.zip`
+- SHA-256：`4415202f170b5c9513eb7c6854209688e518d017f4b53a4a0be28ca07cfd4687`
 - `check_materials`：通过
 - 内含：2 份团队场景 JSON、场景描述 PDF、解决方案 PDF、答辩 PPTX
 
 注意：附件5 明确 8 个变化用例仅作参考，最终重点为 20×50 / 200×500 两个基线用例；10 场景全量数据用于鲁棒性验收。
-
-最终方案包已通过结构检查，解决方案 PDF/PPTX/场景描述已替换为 v1.1 最终版。
 
 ## 构建命令
 

@@ -1261,6 +1261,35 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             # _best_pair_swap 400×400 = 3.6ms/次, it%3 调用 2964 次 = 10.7s / 15s!
             # 占 tabu 总时间的 69%! 增益可忽略 (pair swap 找到的 gain 几乎总 < 1-opt).
             # 保留 stall 时的 2-opt escape (低频, 有用)
+
+        # v25.19: optional periodic 2-opt pair swap (v1.1 quality feature).
+        # v25 removed it for speed; exposing it lets a quality stage trade
+        # a little time for a better basin without replacing the whole kernel.
+        try:
+            pair_every = int(os.environ.get("PROCESSOR_PAIR_SWAP_EVERY", "0"))
+        except ValueError:
+            pair_every = 0
+        if pair_every > 0 and rows > 4 and it % pair_every == 0:
+            try:
+                p_i1, p_i2, p_gain = _best_pair_swap(cur, obj, P, obj.v, rows_idx)
+            except Exception:
+                p_gain = -np.inf
+            if p_gain > 1e-9 and p_gain > gain:
+                p_j1, p_j2 = cur[p_i1], cur[p_i2]
+                obj.apply(p_i1, p_j1, p_j2)
+                obj.apply(p_i2, p_j2, p_j1)
+                cur[p_i1], cur[p_i2] = p_j2, p_j1
+                j_old_arr[p_i1], j_old_arr[p_i2] = p_j2, p_j1
+                tabu_until[p_i1, p_j1] = it + tenure
+                tabu_until[p_i2, p_j2] = it + tenure
+                cur_score += p_gain
+                _delta_dirty = True
+                stall = 0
+                if cur_score > best_score + 1e-12:
+                    best_score = cur_score
+                    best = list(cur)
+                continue
+
         if gain == -np.inf:
             break
 
@@ -3020,6 +3049,25 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     # ★ v24: Phase C/D 全部砍掉! 省时间给 Phase A/B
     # final_selection: 直接用 best 变量 (v23 修复: candidates max_n=6 会挤掉 Phase A 冠军)
     best_score = _destroyed_value(best, P, v)
+
+    # v25.13: v25 的 LLM 流水线常常 8s 就结束，20s 预算还有余量。
+    # 用剩余时间做最终 tabu 精修，把速度优势保留在 12-15s，同时追回 P2。
+    try:
+        polish_s = float(os.environ.get("PROCESSOR_FINAL_POLISH_S", "0"))
+    except ValueError:
+        polish_s = 0.0
+    polish_s = max(0.0, min(10.0, polish_s))
+    if polish_s > 0 and time.perf_counter() < deadline:
+        polish_deadline = min(deadline, time.perf_counter() + polish_s)
+        polished, polished_score, _ = _tabu_search(
+            best, P, v, polish_deadline, theta=llm_theta, gating=llm_gating)
+        if polished_score > best_score + 1e-12:
+            best, best_score = polished, polished_score
+        rounds.append({"round": len(rounds) + 1, "phase": "final_polish",
+                       "score": round(polished_score, 2),
+                       "delta_vs_best": round(polished_score - best_score, 2),
+                       "polish_s": polish_s})
+
     rounds.append({"round": len(rounds) + 1, "phase": "final_selection",
                    "score": round(best_score, 2), "delta_vs_best": 0.0})
     return best, best_score, rounds

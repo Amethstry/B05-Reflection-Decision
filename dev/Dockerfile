@@ -24,6 +24,7 @@ ENV DATA_ROOT=/input
 # The code defaults stay at three rounds / 30s and can be restored by env.
 ENV PROCESSOR_RETHINK_BUDGET_S=20
 ENV PROCESSOR_MAX_REFLECTION_ROUNDS=2
+ENV PROCESSOR_PAIR_SWAP_EVERY=10
 
 # 入口：run.sh 里调用选手代码，可传参覆盖
 ENTRYPOINT ["/app/program/solution/run.sh"]

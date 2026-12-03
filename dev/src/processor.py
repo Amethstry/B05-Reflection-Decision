@@ -1261,6 +1261,35 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             # _best_pair_swap 400×400 = 3.6ms/次, it%3 调用 2964 次 = 10.7s / 15s!
             # 占 tabu 总时间的 69%! 增益可忽略 (pair swap 找到的 gain 几乎总 < 1-opt).
             # 保留 stall 时的 2-opt escape (低频, 有用)
+
+        # v25.19: optional periodic 2-opt pair swap (v1.1 quality feature).
+        # v25 removed it for speed; exposing it lets a quality stage trade
+        # a little time for a better basin without replacing the whole kernel.
+        try:
+            pair_every = int(os.environ.get("PROCESSOR_PAIR_SWAP_EVERY", "0"))
+        except ValueError:
+            pair_every = 0
+        if pair_every > 0 and rows > 4 and it % pair_every == 0:
+            try:
+                p_i1, p_i2, p_gain = _best_pair_swap(cur, obj, P, obj.v, rows_idx)
+            except Exception:
+                p_gain = -np.inf
+            if p_gain > 1e-9 and p_gain > gain:
+                p_j1, p_j2 = cur[p_i1], cur[p_i2]
+                obj.apply(p_i1, p_j1, p_j2)
+                obj.apply(p_i2, p_j2, p_j1)
+                cur[p_i1], cur[p_i2] = p_j2, p_j1
+                j_old_arr[p_i1], j_old_arr[p_i2] = p_j2, p_j1
+                tabu_until[p_i1, p_j1] = it + tenure
+                tabu_until[p_i2, p_j2] = it + tenure
+                cur_score += p_gain
+                _delta_dirty = True
+                stall = 0
+                if cur_score > best_score + 1e-12:
+                    best_score = cur_score
+                    best = list(cur)
+                continue
+
         if gain == -np.inf:
             break
 

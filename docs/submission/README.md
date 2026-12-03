@@ -6,6 +6,8 @@
 
 ## 当前状态
 
+已提交版本、本地验收包和可用于方案及答辩的运行证据见 [通用框架与验收证据](ENGINEERING_ACCEPTANCE_20261202.md)。
+
 **代码包：v1.1 已就绪（按官方问答修正）**
 
 - `tmp/integration_processor_20261202_1027/submission_final_v11/知行智策队_代码_v1.1.zip`

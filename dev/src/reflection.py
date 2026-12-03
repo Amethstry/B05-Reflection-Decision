@@ -92,16 +92,25 @@ def load_benchmark(path: Path) -> tuple[str, dict[str, str], list[dict]]:
     return domain, labels, cases
 
 
+def normalize_answer_ids(data: object) -> dict:
+    if not isinstance(data, dict):
+        raise ValueError("Answers must map case IDs to labels.")
+    answers = {}
+    for key, label in data.items():
+        case_id = required_text(key, "Answer case ID")
+        if case_id in answers:
+            raise ValueError(f"Duplicate answer case ID {case_id!r} after trimming whitespace.")
+        answers[case_id] = label
+    return answers
+
+
 def load_answers(path: Path, labels: dict[str, str]) -> dict[str, str]:
     if not path.exists():
         return {}
-    data = scene_io.read_json(path)
-    if not isinstance(data, dict) or any(
-        not isinstance(value, str) or value not in labels or not key.strip()
-        for key, value in data.items()
-    ):
+    answers = normalize_answer_ids(scene_io.read_json(path))
+    if any(not isinstance(value, str) or value not in labels for value in answers.values()):
         raise ValueError("answers.json must map case IDs to allowed labels.")
-    return data
+    return answers
 
 
 def decide(model: ModelClient, stage: str, instructions: str, labels: dict[str, str],

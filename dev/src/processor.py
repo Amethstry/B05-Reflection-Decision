@@ -3020,6 +3020,25 @@ def _reflect_loop(P, v, inits, budget, scene_name, client):
     # ★ v24: Phase C/D 全部砍掉! 省时间给 Phase A/B
     # final_selection: 直接用 best 变量 (v23 修复: candidates max_n=6 会挤掉 Phase A 冠军)
     best_score = _destroyed_value(best, P, v)
+
+    # v25.13: v25 的 LLM 流水线常常 8s 就结束，20s 预算还有余量。
+    # 用剩余时间做最终 tabu 精修，把速度优势保留在 12-15s，同时追回 P2。
+    try:
+        polish_s = float(os.environ.get("PROCESSOR_FINAL_POLISH_S", "0"))
+    except ValueError:
+        polish_s = 0.0
+    polish_s = max(0.0, min(10.0, polish_s))
+    if polish_s > 0 and time.perf_counter() < deadline:
+        polish_deadline = min(deadline, time.perf_counter() + polish_s)
+        polished, polished_score, _ = _tabu_search(
+            best, P, v, polish_deadline, theta=llm_theta, gating=llm_gating)
+        if polished_score > best_score + 1e-12:
+            best, best_score = polished, polished_score
+        rounds.append({"round": len(rounds) + 1, "phase": "final_polish",
+                       "score": round(polished_score, 2),
+                       "delta_vs_best": round(polished_score - best_score, 2),
+                       "polish_s": polish_s})
+
     rounds.append({"round": len(rounds) + 1, "phase": "final_selection",
                    "score": round(best_score, 2), "delta_vs_best": 0.0})
     return best, best_score, rounds

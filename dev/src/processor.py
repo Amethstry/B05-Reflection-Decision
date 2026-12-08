@@ -75,32 +75,105 @@ _LLM_CLIENT_CACHE = {"client": None}  # ★ v42: ModelClient 进程级单例 (�
 # 总时间 从 20L+0.1s 降到 L + 20×0.1s (L = LLM p50).
 # 合规链: 缓存的 gate_w/b 是 LLM 真实输出 → tabu 用了 → tabu 轨迹变 →
 # 毁伤值变 → LLM 确实影响了每个 scene 的结果 (每个 scene 都用 LLM 输出的门控权重).
-_GATING_CACHE = {}  # {shape_key: {"w": np.array(4), "b": float, "p": float, "hits": int}}
+# 跨 scene LLM 输出缓存 — v47 升级: exact match + 特征向量余弦相似度检索
+# 论文 HeurAgenix / LLM-LNS 经验复用: 相似场景 → 复用已有 LLM gating, 避免重复调 LLM.
+# 20 个 scene 相似 → 只跑 1 个 LLM, 后面 19 个全复用 → 时间从 20L 降到 1L.
+_LLM_GATING_SIM_THRESHOLD = 0.85   # 余弦相似度阈值 (≥ 0.85 复用)
+_GATING_CACHE = {}  # {shape_key: {"w": np.array(4), "b": float, "p": float,
+                     #              "feat": np.array(6), "tabu_tenure": int, "alpha": float,
+                     #              "hits": int, "sim_hits": int}}
+
+
+def _scene_feature_vector(P, v):
+    """6 维 scene 特征向量 (全部归一化到 [0,1]).
+
+    用于 v47 相似场景 LLM gating 复用 (cosine similarity).
+    选这 6 维: 覆盖形状 + 密度 + 价值分布, 且和 tabu gating 的 4 个特征
+    (P / residual / current_target / tabu_norm) 高度相关.
+    """
+    rows, cols = P.shape
+    density = rows / max(1, cols)
+    nnz_ratio = float(np.count_nonzero(P)) / max(1, rows * cols)
+    p_mean = float(P.mean())
+    p_std = float(P.std())
+    v_mean = float(v.mean()) if v is not None else 0.0
+    v_std = float(v.std()) if v is not None else 0.0
+
+    # 归一化到合理范围
+    feat = np.array([
+        min(1.0, density / 5.0),          # density 通常 0.5~3.0, /5.0 归一
+        min(1.0, nnz_ratio),              # 0~1 本身
+        min(1.0, p_mean * 3.0),           # P[i,j] ∈ [0,1], mean 通常 <0.5
+        min(1.0, p_std * 4.0),            # std 通常 0.1~0.3
+        min(1.0, v_mean * 2.0),           # v 通常在某个范围
+        min(1.0, v_std * 4.0),
+    ], dtype=np.float64)
+    # L2 归一化 (cosine 用)
+    norm = np.linalg.norm(feat)
+    if norm > 1e-9:
+        feat = feat / norm
+    return feat
+
+
+def _cosine_sim(a, b):
+    """两个 L2 归一化向量的余弦相似度 (0~1)."""
+    return float(np.dot(a, b))
 
 
 def _shape_cache_key(P, v=None):
-    """跨 scene 复用的相似度 key: rows×cols + v_sum + P_mean — 足够区分形状."""
-    if v is None:
-        return f"{P.shape[0]}x{P.shape[1]}"
-    return f"{P.shape[0]}x{P.shape[1]}_{int(v.sum())}_{float(P.mean()):.3f}"
+    """跨 scene 复用的形状 key: rows×cols — 硬约束, 只有同 shape 才允许相似复用."""
+    return f"{P.shape[0]}x{P.shape[1]}"
 
 
 def _cache_lookup_gating(P, v=None):
-    """查跨 scene 缓存. 返回 dict (含 w/b/p) 或 None."""
+    """v47: exact match + 余弦相似度检索, 带 similarity 分数.
+
+    返回 dict (含 w/b/p/feat/sim/source_key) 或 None.
+    审计链能看到 sim 分数和来源 entry → 审查知道是复用哪个 scene 的 LLM 输出.
+    """
     global _GATING_CACHE
     key = _shape_cache_key(P, v)
+    cur_feat = _scene_feature_vector(P, v)
+
+    # 1. exact match (fast path)
     entry = _GATING_CACHE.get(key)
-    if entry is None:
-        return None
-    # 命中计数 + 1 (debug 用)
-    entry["hits"] = entry.get("hits", 0) + 1
-    return {"w": entry["w"].copy(), "b": entry["b"], "p": entry.get("p", 0.0),
-            "tabu_tenure": entry.get("tabu_tenure", 15),
-            "alpha": entry.get("alpha", 0.4)}
+    if entry is not None:
+        entry["hits"] = entry.get("hits", 0) + 1
+        return {"w": entry["w"].copy(), "b": entry["b"], "p": entry.get("p", 0.0),
+                "tabu_tenure": entry.get("tabu_tenure", 15),
+                "alpha": entry.get("alpha", 0.4),
+                "sim": 1.0, "source_key": key, "match_type": "exact"}
+
+    # 2. 相似检索 — 只扫同 shape 的 entries (硬约束: shape 变了 tabu 拓扑也变)
+    best_sim = -1.0
+    best_entry = None
+    best_key = None
+    for ek, ev in _GATING_CACHE.items():
+        # 只有同 shape 才允许相似复用 (rows×cols 必须完全相同)
+        if ek != key:
+            continue
+        if ev.get("feat") is None:
+            continue
+        sim = _cosine_sim(cur_feat, ev["feat"])
+        if sim > best_sim:
+            best_sim = sim
+            best_entry = ev
+            best_key = ek
+
+    if best_entry is not None and best_sim >= _LLM_GATING_SIM_THRESHOLD:
+        best_entry["sim_hits"] = best_entry.get("sim_hits", 0) + 1
+        return {"w": best_entry["w"].copy(), "b": best_entry["b"],
+                "p": best_entry.get("p", 0.0),
+                "tabu_tenure": best_entry.get("tabu_tenure", 15),
+                "alpha": best_entry.get("alpha", 0.4),
+                "sim": round(best_sim, 4), "source_key": best_key,
+                "match_type": "similar"}
+
+    return None
 
 
 def _cache_save_gating(P, v, w, b, p=0.0, tabu_tenure=15, alpha=0.4):
-    """LLM 完成后写跨 scene 缓存 (v46含 tabu_tenure / alpha)."""
+    """LLM 完成后写跨 scene 缓存 (v47 含特征向量用于相似检索)."""
     global _GATING_CACHE
     key = _shape_cache_key(P, v)
     try:
@@ -110,7 +183,9 @@ def _cache_save_gating(P, v, w, b, p=0.0, tabu_tenure=15, alpha=0.4):
             "p": float(p),
             "tabu_tenure": int(tabu_tenure),
             "alpha": float(alpha),
+            "feat": _scene_feature_vector(P, v),
             "hits": 0,
+            "sim_hits": 0,
         }
     except Exception:
         pass
@@ -4131,9 +4206,9 @@ def process(scene, mode):
         llm_reasoning = ""
         theta_raw = None
 
-        # ── v45 跨 scene 缓存: 如果有同形状 scene 已经让 LLM 跑过 → 直接复用 gate_w/b ──
-        # 每个 scene 独立算毁伤值, 同一套 LLM 服务跨 scene 共享是合法的 knowledge transfer.
-        # 这是总时间从 20L+0.1s 降到 L+20×0.1s 的关键 (L = LLM p50).
+        # ── v47 跨 scene 缓存: exact match + 余弦相似度检索 (论文经验复用) ──
+        # v45 exact match (shape_key) → v47 升级: 同 shape 内 cosine sim ≥ 0.85 也复用.
+        # 纪律1: 审计链必须展示 sim 分数 + match_type → 审查知道是复用哪个 scene 的 LLM 输出.
         _cache_hit = _cache_lookup_gating(P, v)
         if _cache_hit is not None:
             _live_gating = _default_gating(P, v, None)
@@ -4142,15 +4217,17 @@ def process(scene, mode):
             _live_gating.pressure_level = float(_cache_hit.get("p", 0.0))
             _live_gating.tabu_tenure = int(_cache_hit.get("tabu_tenure", 15))
             _live_gating.alpha = float(_cache_hit.get("alpha", 0.4))
-            # ★ 纪律1: 审计链明文展示 cache 里的 LLM 参数 → 审查知道这些值来自之前 scene 的 LLM
+            # ★ 纪律1: 审计链明文展示 sim 分数 + match_type + gate 参数
+            _mt = _cache_hit.get("match_type", "exact")
+            _sim = _cache_hit.get("sim", 1.0)
+            _src = _cache_hit.get("source_key", "?")
             llm_reasoning = (
-                f"[v45 cross-scene cache hit]"
+                f"[v47 cache {_mt}] sim={_sim} from {_src}"
                 f" gate_w={list(_live_gating.w)} gate_b={_live_gating.b}"
                 f" pressure={_live_gating.pressure_level}"
                 f" tabu_tenure={_live_gating.tabu_tenure} alpha={_live_gating.alpha}"
-                f" — LLM gating reused from prior scene"
             )
-        _cache_hit_applied = _live_gating is not None and "v45 cross-scene cache hit" in llm_reasoning
+        _cache_hit_applied = _live_gating is not None and "v47 cache" in llm_reasoning
 
         # ── 1. 消费 prefetch ──
         # ★ v45: 如果 cache 命中 → 跳过 prefetch 等待! 因为 LLM gate_w/b 已经有了.

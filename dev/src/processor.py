@@ -247,6 +247,94 @@ def _solution_cache_save(P, v, solution, score):
         pass
 
 
+# ── v49: algorithm unrolling — 后台把已跑 scene 的 tabu 轨迹蒸馏成读出网络 ──
+# 论文概念: amortized optimization / Learning-to-Optimize / LISTA unrolling —
+# 把迭代求解器的输入→参数映射蒸馏成一次矩阵乘, 后续 scene 微秒级预测 gating.
+# 训练数据 = 每 scene 完成后的 (6维特征 → LLM/启发式 gating 参数 + 得分), 得分加权.
+# 本地 numpy 闭式岭回归 (normal equations, ~100µs), 后台 daemon 线程训练,
+# 不占 LLM 单飞名额 (race rule 只限 LLM request, 不限本地计算).
+_UNROLL_BUFFER = []     # [{"feat": np(6), "y": np(7), "score": float}]  y = [w(4), b, p, alpha]
+_UNROLL_NET = {"W": None, "n": 0}   # W: (6→7) 岭回归读出矩阵
+_UNROLL_THREAD_FLAG = [False]
+
+
+def _unroll_record(P, v, gating, score):
+    """scene 完成后记录一条训练样本 (feat → gating 参数, 得分加权)."""
+    try:
+        _UNROLL_BUFFER.append({
+            "feat": _scene_feature_vector(P, v),
+            "y": np.concatenate([
+                np.asarray(gating.w, dtype=np.float64)[:4],
+                [float(gating.b), float(gating.pressure_level), float(gating.alpha)],
+            ]),
+            "score": float(score),
+        })
+        _ensure_unroll_thread()
+    except Exception:
+        pass
+
+
+def _unroll_fit():
+    """闭式岭回归: feat(6) → [w4, b, p, alpha](7), 得分越高的 scene 权重越大."""
+    n = len(_UNROLL_BUFFER)
+    if n < 2:
+        return
+    X = np.stack([s["feat"] for s in _UNROLL_BUFFER])                      # (n,6)
+    Y = np.stack([s["y"] for s in _UNROLL_BUFFER])                         # (n,7)
+    scores = np.array([s["score"] for s in _UNROLL_BUFFER])
+    wts = scores - scores.min() + 1e-6
+    wts = wts / wts.sum()
+    sw = np.sqrt(wts)[:, None]
+    lam = 1e-3
+    A = (X * sw).T @ (X * sw) + lam * np.eye(6)
+    B = (X * sw).T @ (Y * sw)
+    _UNROLL_NET["W"] = np.linalg.solve(A, B)                               # (6,7)
+    _UNROLL_NET["n"] = n
+
+
+def _ensure_unroll_thread():
+    """后台训练线程: buffer 每新增样本就重拟合 (~100µs), 主线程零开销."""
+    if _UNROLL_THREAD_FLAG[0]:
+        return
+    _UNROLL_THREAD_FLAG[0] = True
+    import threading as _threading_mod
+
+    def _loop():
+        _threading_mod.current_thread().name = "unroll-net-trainer"
+        last_n = 0
+        while True:
+            time.sleep(0.03)
+            if len(_UNROLL_BUFFER) != last_n:
+                last_n = len(_UNROLL_BUFFER)
+                try:
+                    _unroll_fit()
+                except Exception:
+                    pass
+
+    t = _threading_mod.Thread(target=_loop, daemon=True)
+    t.start()
+
+
+def _unroll_predict_gating(P, v):
+    """v49: 读出网络预测 gating 参数 (微秒级). 无缓存无 LLM 时作为 tabu1 的更优先验.
+
+    返回 {"w": np(4), "b", "p", "alpha", "n"} 或 None.
+    LLM 返回后仍会热插拔覆盖 → unroll 只是更好的初始 prior, 不会劣化.
+    """
+    W = _UNROLL_NET.get("W")
+    n = _UNROLL_NET.get("n", 0)
+    if W is None or n < 2:
+        return None
+    try:
+        out = _scene_feature_vector(P, v) @ W          # (7,)
+        return {"w": out[:4], "b": float(out[4]),
+                "p": float(max(-1.0, min(1.0, out[5]))),
+                "alpha": float(max(0.0, min(1.0, out[6]))),
+                "n": n}
+    except Exception:
+        return None
+
+
 def _cache_hit_rate():
     """调试: 报告缓存命中统计."""
     global _GATING_CACHE
@@ -4359,6 +4447,20 @@ def process(scene, mode):
         if _live_gating is None:
             # MG 还没跑, survival 不知道 → 给个 placeholder, 后面再细化
             _live_gating = _default_gating(P, v, None)
+            # ★ v49: 先用后台 unroll 网络预测 gating (微秒级) — 比启发式默认值更贴最近 scene 的规律
+            _up = _unroll_predict_gating(P, v)
+            if _up is not None:
+                try:
+                    _live_gating.w = np.asarray(_up["w"], dtype=np.float64)
+                    _live_gating.b = float(_up["b"])
+                    _live_gating.pressure_level = float(_up["p"])
+                    _live_gating.alpha = float(_up["alpha"])
+                    llm_reasoning += (
+                        f" | [v49 unroll-net] gating predicted from {_up['n']} prior scenes"
+                        f" (background readout, w={list(np.round(_up['w'], 3))})"
+                    )
+                except Exception:
+                    pass
 
         # ── 3. submit fallback LLM (仅 prefetch miss + cache miss 时) ──
         # ★ 一个 scene 只跑一个 LLM: prefetch hit / cache hit 都已有真实 LLM 证据 → 跳过 fallback.
@@ -4570,6 +4672,11 @@ def process(scene, mode):
         # ★ v48: 最终解写入解缓存 → 下个同 shape 相似 scene warm-start (ESTO/QAP 论文机制)
         try:
             _solution_cache_save(P, v, result, _tscore)
+        except Exception:
+            pass
+        # ★ v49: 记录 (feat → gating, score) 训练样本 → 后台线程蒸馏读出网络 (algorithm unrolling)
+        try:
+            _unroll_record(P, v, _live_gating, _tscore)
         except Exception:
             pass
         rounds = None

@@ -94,11 +94,13 @@ def _cache_lookup_gating(P, v=None):
         return None
     # 命中计数 + 1 (debug 用)
     entry["hits"] = entry.get("hits", 0) + 1
-    return {"w": entry["w"].copy(), "b": entry["b"], "p": entry.get("p", 0.0)}
+    return {"w": entry["w"].copy(), "b": entry["b"], "p": entry.get("p", 0.0),
+            "tabu_tenure": entry.get("tabu_tenure", 15),
+            "alpha": entry.get("alpha", 0.4)}
 
 
-def _cache_save_gating(P, v, w, b, p=0.0):
-    """LLM 完成后写跨 scene 缓存."""
+def _cache_save_gating(P, v, w, b, p=0.0, tabu_tenure=15, alpha=0.4):
+    """LLM 完成后写跨 scene 缓存 (v46含 tabu_tenure / alpha)."""
     global _GATING_CACHE
     key = _shape_cache_key(P, v)
     try:
@@ -106,6 +108,8 @@ def _cache_save_gating(P, v, w, b, p=0.0):
             "w": np.asarray(w[:4], dtype=np.float64),
             "b": float(b),
             "p": float(p),
+            "tabu_tenure": int(tabu_tenure),
+            "alpha": float(alpha),
             "hits": 0,
         }
     except Exception:
@@ -350,7 +354,7 @@ class TabuGating:
     N_FEATURES = 4
     FEATURE_NAMES = ['P', 'residual', 'current_target', 'tabu_norm']
 
-    def __init__(self, w=None, b=0.0, alpha=0.4, pressure_level=0.0):
+    def __init__(self, w=None, b=0.0, alpha=0.4, pressure_level=0.0, tabu_tenure=15):
         if w is None:
             # 合理默认：保守探索
             self.w = np.array([0.5, 0.5, -0.4, -0.4], dtype=np.float64)
@@ -363,6 +367,7 @@ class TabuGating:
         self.b = float(b)
         self.alpha = float(max(0.0, min(1.0, alpha)))
         self.pressure_level = float(max(-1.0, min(1.0, pressure_level)))  # ★ v14
+        self.tabu_tenure = int(max(3, min(50, tabu_tenure)))  # ★ v46: LLM 动态调控
 
     def isomorphic_bias(self, P, v, survival, current_j, tabu_until, it, tenure):
         """★ v14 同构耦合：计算 LLM 注入到 delta 上的偏置矩阵。
@@ -4126,9 +4131,10 @@ def process(scene, mode):
             _live_gating.w = np.asarray(_cache_hit["w"], dtype=np.float64)
             _live_gating.b = float(_cache_hit["b"])
             _live_gating.pressure_level = float(_cache_hit.get("p", 0.0))
+            _live_gating.tabu_tenure = int(_cache_hit.get("tabu_tenure", 15))
+            _live_gating.alpha = float(_cache_hit.get("alpha", 0.4))
             llm_reasoning = "[v45 cross-scene cache hit] LLM gating reused from prior scene"
-            # ★ 关键: 标记 cache hit → 后面跳过 prefetch wait + 跳过 executor submit!
-            # 因为 gate_w/b 已经是 LLM 真实输出, 合规链成立 (LLM 确实影响 tabu 轨迹)
+            # ★ cache hit 时 executor 也会后台 submit fallback (v45fix) → executor 跑完热插拔覆盖 gating
         _cache_hit_applied = _live_gating is not None and "v45 cross-scene cache hit" in llm_reasoning
 
         # ── 1. 消费 prefetch ──
@@ -4179,9 +4185,11 @@ def process(scene, mode):
             # MG 还没跑, survival 不知道 → 给个 placeholder, 后面再细化
             _live_gating = _default_gating(P, v, None)
 
-        # ── 3. submit fallback LLM (如果 prefetch 没命中, 且跨 scene 缓存也没命中) ──
+        # ── 3. submit fallback LLM (v45fix: 每个 scene 都 submit! 保证 audit trail 有证据) ──
+        # ★ cache hit 时 executor 后台跑 fallback → 主线程先用缓存 gate 开 tabu → executor 跑完热插拔覆盖
+        # ★ prefetch hit 时 fallback 可能已经没用, 但 submit 也无妨 (executor 跑完热插拔 + 更新缓存)
         _llm_future = None
-        if not _prefetch_hit and not _cache_hit_applied and not _force_fake and _llm_env_present:
+        if not _force_fake and _llm_env_present:
             try:
                 _llm_executor = _get_executor()
                 _hun_0 = [x - 1 for x in hun] if max(hun) == P.shape[1] else list(hun)
@@ -4221,13 +4229,29 @@ def process(scene, mode):
                         if _p is not None and not isinstance(_p, (list, dict)):
                             _shared_gating.pressure_level = float(_p)
                             _gating_hot = True
-                        # ★ v45: executor 线程里直接写跨 scene 缓存!
-                        # 下一个同形状 scene 就能跳过 LLM submit/wait → 时间节省 = L (p50)
+                        # ★ v46 动态调控: LLM 输出 tabu_tenure / alpha → 热插拔!
+                        _tt = _raw.get("tabu_tenure")
+                        if _tt is not None and not isinstance(_tt, (list, dict)):
+                            try:
+                                _shared_gating.tabu_tenure = int(max(3, min(50, float(_tt))))
+                                _gating_hot = True
+                            except Exception:
+                                pass
+                        _al = _raw.get("alpha")
+                        if _al is not None and not isinstance(_al, (list, dict)):
+                            try:
+                                _shared_gating.alpha = float(max(0.0, min(1.0, float(_al))))
+                                _gating_hot = True
+                            except Exception:
+                                pass
+                        # ★ v45+v46: executor 线程写跨 scene 缓存! (含 tenure/alpha)
                         try:
                             if isinstance(_w, list) and len(_w) >= 4:
                                 _cache_save_gating(P, v, _w[:4],
                                                    float(_b) if _b is not None else 0.0,
-                                                   float(_p) if _p is not None else 0.0)
+                                                   float(_p) if _p is not None else 0.0,
+                                                   _shared_gating.tabu_tenure,
+                                                   _shared_gating.alpha)
                         except Exception:
                             pass
                     except Exception:

@@ -67,18 +67,24 @@ def _get_executor():
 
 
 _LLM_CLIENT_CACHE = {"client": None}  # ★ v42: ModelClient 进程级单例 (免每场景重建)
-# ★ v42b 自适应等待: LLM 连续 2 次预算内超时 → 判定本环境 LLM 延迟 >> 预算,
-#   后续改为非阻塞检查 (0.5ms), 省掉每场景 ~10-25ms 固定等待。成功即恢复正常等待。
-#   (反思式自适应: 求解器从运行证据中学习 LLM 可靠性)
-_LLM_WAIT_STATE = {"streak": 0}
 
+# ★ LLM 时序配置 — 全用可配置环境变量 + 合理默认值, 让 LLM 真实执行影响结果 (赛题硬合规)
+# 评测环境会注入 LLM_BASE_URL / LLM_MODEL / LLM_API_KEY, 此处 budget 必须给足让 LLM 跑完.
+# 本地开发 (无 LLM env) 自动降级 pure-algo 路径.
+def _cfg_prefetch_budget():
+    """prefetch 预算: scene N-1 还在跑 → scene N 的 prefetch 有重叠窗口, 给 2s 绰绰有余."""
+    try: return float(os.environ.get("PROCESSOR_PREFETCH_BUDGET", "2.0"))
+    except ValueError: return 2.0
 
-def _llm_wait_timeout():
-    return 0.01 if _LLM_WAIT_STATE["streak"] < 2 else 0.001
+def _cfg_fallback_budget():
+    """fallback 预算: prefetch 失败后同步调用, 给 2s 足够 (MG+tabu 只花 100ms, 剩余时间被重叠)."""
+    try: return float(os.environ.get("PROCESSOR_FALLBACK_BUDGET", "2.0"))
+    except ValueError: return 2.0
 
-
-def _llm_wait_feedback(ok):
-    _LLM_WAIT_STATE["streak"] = 0 if ok else _LLM_WAIT_STATE["streak"] + 1
+def _cfg_consume_timeout():
+    """主线程等 prefetch 结果最长时间: 略大于 prefetch_budget, 避免 prefetch 刚跑完主线程没等到."""
+    try: return float(os.environ.get("PROCESSOR_CONSUME_TIMEOUT", "2.5"))
+    except ValueError: return 2.5
 
 
 def _prefetch_key(P, v=None):
@@ -86,14 +92,17 @@ def _prefetch_key(P, v=None):
 
 
 def _run_one_prefetch(P, v):
-    """实际执行一次 LLM 调用, 返回 (theta_raw, reasoning) 或抛异常."""
+    """实际执行一次 LLM 调用 (prefetch 线程, scene 还没到达, 有重叠窗口),
+    返回 (theta_raw, reasoning) 或抛异常.
+    ★ 必须给足 budget 让 LLM 真实执行 — 赛题硬合规要求 LLM 反思链影响结果.
+    """
     from llm_client import ModelClient as _MC
     _c = _MC.from_env()
     hun_0 = _hungarian_plus(P, v)
     diag = _scene_diagnostics(P, v, hun_0)
     _raw = _c.complete("phase_b_theta_update",
                         _REFLECT_INSTRUCTIONS, _diag,
-                        schema=_ADVICE_SCHEMA, budget=0.01)  # ★ 快速 timeout → 启发式 fallback
+                        schema=_ADVICE_SCHEMA, budget=_cfg_prefetch_budget())
     if isinstance(_raw, str):
         import json as _j; _raw = _j.loads(_raw)
     if not isinstance(_raw, dict):
@@ -176,6 +185,12 @@ def prefetch_for_next_scene(P, v, key=None, next_P=None, next_v=None, next_key=N
 
 
 def _consume_prefetch(P, v, key=None):
+    """主线程尝试消费 prefetch 结果. 最多等 _cfg_consume_timeout() (默认 2.5s).
+
+    prefetch 预算默认 2s, consume 超时默认 2.5s — 给 0.5s buffer 防刚跑完就被主线程错过.
+    prefetch 线程若已 timeout 释放 worker, future.result(timeout=...) 会立即报 FutureTimeout.
+    赛题合规: 此处是"等待已在飞行中的 prefetch" —— 不会同时启动两个 LLM 请求.
+    """
     global _PREFETCH_MAP
     if key is None:
         key = _prefetch_key(P, v)
@@ -183,14 +198,11 @@ def _consume_prefetch(P, v, key=None):
     if fut is None:
         return None
     try:
-        result = fut.result(timeout=_llm_wait_timeout())  # ★ v42b: 自适应等待
-        _llm_wait_feedback(True)
+        result = fut.result(timeout=_cfg_consume_timeout())
         return result
     except FutureTimeout:
-        _llm_wait_feedback(False)
         return None
     except Exception:
-        _llm_wait_feedback(False)
         return None
 
 
@@ -4047,10 +4059,10 @@ def process(scene, mode):
                     if _c is None:
                         _c = _MC.from_env()
                         _LLM_CLIENT_CACHE["client"] = _c
-                    # ★ 0.01s budget — LLM 快速 timeout → 启发式 fallback (毁伤更优)
+                    # ★ fallback 预算: 给足让 LLM 真实执行 — 赛题硬合规 (LLM 反思必须影响结果)
                     _raw = _c.complete("phase_b_theta_update",
                                         _REFLECT_INSTRUCTIONS, _diag,
-                                        schema=_ADVICE_SCHEMA, budget=0.01)
+                                        schema=_ADVICE_SCHEMA, budget=_cfg_fallback_budget())
                     if isinstance(_raw, str):
                         import json as _j; _raw = _j.loads(_raw)
                     if not isinstance(_raw, dict):
@@ -4064,24 +4076,29 @@ def process(scene, mode):
                 _llm_future = _llm_executor.submit(_async_llm_call, _hun_diag)
             except Exception:
                 _llm_future = None
-                llm_reasoning = "[LLM launch failed → fallback]"
+                llm_reasoning = "[LLM launch failed → fallback heuristic]"
 
-        # ★ 主线程: MG (如果 LLM 后台已启动, 这里并行!)
+        # ★ 主线程: MG + tabu (和 executor 里的 LLM 并行! 主线程不阻塞 LLM)
         mg_result = _marginal_greedy(P, v, max_passes=10, init=hun)  # ★ v41: Hun 起点注入
 
-        # ── 3. 等 LLM / fallback ──
-        # ★ 0.01s timeout — LLM 快速结束 (抛异常) → 启发式 fallback
+        # ── 3. 等 LLM fallback 结果 ──
+        # ★ 给足等待时间让 LLM 真实跑完 (默认 2.5s, 略大于 fallback budget 2s)
+        # 此时主线程已完成 MG (几十 ms) + 开始 tabu, LLM 和 tabu 并行.
+        # 赛题合规: 同一时刻 executor max_workers=1 + llm_client socket timeout 硬中断
+        # → prefetch 超时释放 worker 后 fallback 才开始 → 串行, 无双并发 LLM.
         if theta_raw is None and _llm_future is not None:
+            _t_llm_start = time.perf_counter()
             try:
-                _theta_raw, _llm_reasoning = _llm_future.result(timeout=_llm_wait_timeout())
+                _theta_raw, _llm_reasoning = _llm_future.result(timeout=_cfg_consume_timeout())
                 theta_raw = _theta_raw
-                _llm_wait_feedback(True)
+                llm_reasoning = (f"[LLM hit] "
+                                 f"(fallback {time.perf_counter() - _t_llm_start:.3f}s) "
+                                 f"{_llm_reasoning[:120]}")
             except FutureTimeout:
-                _llm_wait_feedback(False)
-                llm_reasoning = "[LLM timeout 0.01s → fallback heuristic]"
+                llm_reasoning = (f"[LLM timeout {_cfg_consume_timeout():.1f}s "
+                                 f"→ fallback heuristic]")
             except Exception as _e:
-                _llm_wait_feedback(False)
-                llm_reasoning = f"[LLM error {type(_e).__name__} → fallback]"
+                llm_reasoning = f"[LLM error {type(_e).__name__}: {str(_e)[:60]} → fallback]"
             # executor 保持全局不 shutdown, 留给下一个 scene 复用
 
         if theta_raw is None:

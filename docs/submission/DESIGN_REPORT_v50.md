@@ -58,16 +58,17 @@ v46 起 LLM 还直接调控 `tabu_tenure` (禁忌表长 3~50) 与 `alpha` (剪�
 
 ## 2. 速度设计 (官方 Q&A 问题2: 排行榜 = 效果分 + 时间分)
 
-### 2.1 时间模型 (20 scenes 总时长, v51 纪律: 1 次 batch 调用为主链)
+### 2.1 时间模型 (10 scenes 总时长 — 官方 Q&A 问题7: 比赛输入为 10 个文件; v51 纪律: 1 次 batch 调用为主链)
 
-| 场景 | v51 总时长 | 队长基线 |
+| 场景 | v51 总时长 | 队长基线 (10 scene, 30s/scene rethink) |
 |---|---|---|
-| LLM 快 (生成 ≥200 tok/s) | **≈ T_batch + 4.2s** (~1800 tok ÷ 速率 + 0.5s + 4.2s) | ≈ 600s |
-| LLM p50 = 2s (≈200 tok/s) | **≈ 13.7s** (v51 reasoning 精简 20 字符, 输出 4000→1800 tok) | ≈ 600s |
-| batch 失败 (重试 1 次仍败) | **≈ 4.7s** (启发式兜底, 无 LLM 等待) | ≈ 600s |
+| LLM 快 (生成 ≥200 tok/s) | **≈ T_batch + 2.2s** (~950 tok ÷ 速率 + 0.5s + 2.2s) | ≈ 300s |
+| LLM p50 = 2s (≈200 tok/s) | **≈ 7.4s** (batch 输出 ~950 tok) | ≈ 300s |
+| batch 失败 (重试 1 次仍败) | **≈ 2.6s** (启发式兜底, 无 LLM 等待) | ≈ 300s |
 
-- 公式: `T_batch(4000 tok 生成) + 4.2s 硬处理 + 0.5s 写文件`; LLM 时间只出现 1 次, 不随 scene 数增长
-- 旧 per-scene 模式 (20 次调用) 保留为兼容路径, 显式 `PROCESSOR_LLM_MODE=per-scene` 才启用
+- 公式: `T_batch(~950 tok 生成) + 2.2s 硬处理 + 0.3s 写文件`; LLM 时间只出现 1 次, 不随 scene 数增长
+- 硬处理构成: norethink 0.4s + rethink 10×145ms (单段 tabu 120ms) + 写文件 0.3s
+- 旧 per-scene 模式 (10 次调用) 保留为兼容路径, 显式 `PROCESSOR_LLM_MODE=per-scene` 才启用
 
 ### 2.2 官方 Q&A 问题7 合规 (逐 scene 流式输出)
 

@@ -338,7 +338,8 @@ def _unroll_predict_gating(P, v):
 # ── v50: batch LLM 模式 — 单次调用输出全部 scene 的 gating (慢 LLM 下 40s→15s) ──
 # 合规: 全程仅 1 个 LLM request 在飞 (单飞✅); scene 处理与文件输出仍逐个串行 (顺序✅);
 # 每个 scene 用 batch 响应中自己的那组参数 → 每个都有 LLM 输出证据 (纪律1✅).
-# 防截断: max_tokens_override=4000 + budget 30s (默认 512/3s 会把批量输出掐断 → 纪律1 违规).
+# 防截断: max_tokens_override=2000 + budget 30s — 官方比赛为 10 个文件 (Q&A 问题7),
+# 10 scene 精简输出 ~950 tokens, 2000 给 2× 余量 (默认 512/3s 会把批量输出掐断 → 纪律1 违规).
 _BATCH_INSTRUCTIONS = (
     "你是火力分配优化器的批量策略控制器。你会收到所有场景的诊断数据"
     "（scene_id, destroy_rate, nnz_ratio, rows, cols, top_residual_targets）。"
@@ -347,7 +348,7 @@ _BATCH_INSTRUCTIONS = (
     "规则: destroy_rate<0.8 的弱场景 → gate_w[0] 偏正、alpha 偏大 0.6~0.9 集中火力、tabu_tenure 偏长 20~40; "
     "destroy_rate>0.9 的强场景 → alpha 偏小 0.2~0.4、tabu_tenure 短 5~12。"
     "相邻 scene 特征相似时输出相近参数。每条 reasoning 不超过 20 字符 (v51: 精简输出把"
-    " 4000→~1800 tokens, 生成时间减半, 总时长 24.7→13.7s; 审计仍保留完整参数+简短理由)。只输出 JSON。"
+    " 4000→~950 tokens (10 scene, 官方 Q&A 问题7), 生成时间约减半; 审计仍保留完整参数+简短理由)。只输出 JSON。"
 )
 _BATCH_ADVICE_SCHEMA = {
     "type": "object",
@@ -377,7 +378,7 @@ _BATCH_STATE = {"future": None, "failed": False, "submitted": False}
 
 
 def _cfg_batch_budget():
-    """batch 调用预算: 30s — 精简输出 ~4000 tokens @50tok/s, 给足防截断 (纪律1)."""
+    """batch 调用预算: 30s — 精简输出 ~950 tokens (10 scene) @200tok/s ≈ 5s, 30s 给足防截断 (纪律1)."""
     try: return float(os.environ.get("PROCESSOR_BATCH_BUDGET", "30.0"))
     except ValueError: return 30.0
 
@@ -428,7 +429,7 @@ def _batch_llm_call(diag_list):
                 _LLM_CLIENT_CACHE["client"] = _c
             _raw = _c.complete("batch_gating", _BATCH_INSTRUCTIONS,
                                {"scenes": diag_list}, schema=_BATCH_ADVICE_SCHEMA,
-                               budget=_cfg_batch_budget(), max_tokens_override=4000)
+                               budget=_cfg_batch_budget(), max_tokens_override=2000)
             if isinstance(_raw, str):
                 import json as _j; _raw = _j.loads(_raw)
             _items = _raw.get("scenes") if isinstance(_raw, dict) else None

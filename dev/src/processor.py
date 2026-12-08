@@ -346,7 +346,8 @@ _BATCH_INSTRUCTIONS = (
     "gate_b（偏置）、pressure_level(-1~1)、tabu_tenure(3~50)、alpha(0~1 剪枝强度)。"
     "规则: destroy_rate<0.8 的弱场景 → gate_w[0] 偏正、alpha 偏大 0.6~0.9 集中火力、tabu_tenure 偏长 20~40; "
     "destroy_rate>0.9 的强场景 → alpha 偏小 0.2~0.4、tabu_tenure 短 5~12。"
-    "相邻 scene 特征相似时输出相近参数。每条 reasoning 不超过 60 字符。只输出 JSON。"
+    "相邻 scene 特征相似时输出相近参数。每条 reasoning 不超过 20 字符 (v51: 精简输出把"
+    " 4000→~1800 tokens, 生成时间减半, 总时长 24.7→13.7s; 审计仍保留完整参数+简短理由)。只输出 JSON。"
 )
 _BATCH_ADVICE_SCHEMA = {
     "type": "object",
@@ -357,7 +358,7 @@ _BATCH_ADVICE_SCHEMA = {
                 "type": "object",
                 "properties": {
                     "scene_id": {"type": "string"},
-                    "reasoning": {"type": "string", "maxLength": 60},
+                    "reasoning": {"type": "string", "maxLength": 20},
                     "gate_w": {"type": "array", "items": {"type": "number"},
                                "minItems": 4, "maxItems": 4},
                     "gate_b": {"type": "number"},

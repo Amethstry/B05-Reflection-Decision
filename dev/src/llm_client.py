@@ -181,7 +181,8 @@ class ModelClient:
         except ValueError:
             raise ModelError("LLM_MAX_OUTPUT_TOKENS must be a positive integer.") from None
         if max_tokens_override is not None:
-            # v50 batch 模式: 一次输出全部 scene 的 gating (~4000 tokens), 默认 512 会截断 (纪律1)
+            # v51 batch 模式: 一次输出全部 scene 的 gating (~1800 tokens, reasoning 精简 20 字符),
+            # 默认 512 会截断 (纪律1)
             max_tokens = int(max_tokens_override)
         if max_tokens <= 0:
             raise ModelError("LLM_MAX_OUTPUT_TOKENS must be a positive integer.")

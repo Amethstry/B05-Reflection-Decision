@@ -172,7 +172,7 @@ class ModelClient:
 
     def complete(
         self, stage: str, instructions: str, data: dict, schema: dict,
-        *, budget: float | None = None,
+        *, budget: float | None = None, max_tokens_override: int | None = None,
     ) -> dict:
         """Send one request and decode the assistant's JSON object."""
         global LAST_FINISH_REASON, LAST_RAW_CONTENT
@@ -180,6 +180,9 @@ class ModelClient:
             max_tokens = int(os.environ.get("LLM_MAX_OUTPUT_TOKENS", str(DEFAULT_MAX_OUTPUT_TOKENS)))
         except ValueError:
             raise ModelError("LLM_MAX_OUTPUT_TOKENS must be a positive integer.") from None
+        if max_tokens_override is not None:
+            # v50 batch 模式: 一次输出全部 scene 的 gating (~4000 tokens), 默认 512 会截断 (纪律1)
+            max_tokens = int(max_tokens_override)
         if max_tokens <= 0:
             raise ModelError("LLM_MAX_OUTPUT_TOKENS must be a positive integer.")
         payload = {

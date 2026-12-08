@@ -335,6 +335,128 @@ def _unroll_predict_gating(P, v):
         return None
 
 
+# ── v50: batch LLM 模式 — 单次调用输出全部 scene 的 gating (慢 LLM 下 40s→15s) ──
+# 合规: 全程仅 1 个 LLM request 在飞 (单飞✅); scene 处理与文件输出仍逐个串行 (顺序✅);
+# 每个 scene 用 batch 响应中自己的那组参数 → 每个都有 LLM 输出证据 (纪律1✅).
+# 防截断: max_tokens_override=4000 + budget 30s (默认 512/3s 会把批量输出掐断 → 纪律1 违规).
+_BATCH_INSTRUCTIONS = (
+    "你是火力分配优化器的批量策略控制器。你会收到所有场景的诊断数据"
+    "（scene_id, destroy_rate, nnz_ratio, rows, cols, top_residual_targets）。"
+    "为每个 scene 输出一组门控参数: gate_w[4]（P/残余价值/当前目标/禁忌归一 四特征权重）、"
+    "gate_b（偏置）、pressure_level(-1~1)、tabu_tenure(3~50)、alpha(0~1 剪枝强度)。"
+    "规则: destroy_rate<0.8 的弱场景 → gate_w[0] 偏正、alpha 偏大 0.6~0.9 集中火力、tabu_tenure 偏长 20~40; "
+    "destroy_rate>0.9 的强场景 → alpha 偏小 0.2~0.4、tabu_tenure 短 5~12。"
+    "相邻 scene 特征相似时输出相近参数。每条 reasoning 不超过 60 字符。只输出 JSON。"
+)
+_BATCH_ADVICE_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "scenes": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "scene_id": {"type": "string"},
+                    "reasoning": {"type": "string", "maxLength": 60},
+                    "gate_w": {"type": "array", "items": {"type": "number"},
+                               "minItems": 4, "maxItems": 4},
+                    "gate_b": {"type": "number"},
+                    "pressure_level": {"type": "number", "minimum": -1, "maximum": 1},
+                    "tabu_tenure": {"type": "integer", "minimum": 3, "maximum": 50},
+                    "alpha": {"type": "number", "minimum": 0, "maximum": 1},
+                },
+                "required": ["scene_id", "gate_w", "gate_b", "reasoning"],
+            },
+        },
+    },
+    "required": ["scenes"],
+}
+_BATCH_MAP = {}      # {scene_name: {"w","b","p","tabu_tenure","alpha","reasoning"}}
+_BATCH_STATE = {"future": None, "failed": False, "submitted": False}
+
+
+def _cfg_batch_budget():
+    """batch 调用预算: 30s — 精简输出 ~4000 tokens @50tok/s, 给足防截断 (纪律1)."""
+    try: return float(os.environ.get("PROCESSOR_BATCH_BUDGET", "30.0"))
+    except ValueError: return 30.0
+
+
+def prefetch_batch_all(scenes):
+    """main.py 启动时调用: 单次 LLM 调用拿全部 scene 的 gating.
+
+    返回 True=已提交 batch (main.py 跳过逐 scene prefetch); False=走 per-scene 模式.
+    """
+    global _BATCH_STATE
+    if os.environ.get("PROCESSOR_LLM_MODE", "per-scene") != "batch":
+        return False
+    if _BATCH_STATE["submitted"]:
+        return True
+    if not (_LLM_CLIENT_AVAILABLE and os.environ.get("LLM_BASE_URL", "").strip()
+            and os.environ.get("LLM_MODEL", "").strip()
+            and os.environ.get("LLM_API_KEY", "").strip()):
+        return False
+    try:
+        diag_list = []
+        for _sc in scenes:
+            _P = _sc.data["P"]; _v = _sc.data["v"]
+            _hun = _hungarian_plus(_P, _v)
+            _hun0 = [x - 1 for x in _hun] if max(_hun) == _P.shape[1] else list(_hun)
+            _d = _scene_diagnostics(_P, _v, _hun0)
+            _d["scene_id"] = _sc.name
+            diag_list.append(_d)
+    except Exception:
+        return False
+    _BATCH_STATE["submitted"] = True
+    _BATCH_STATE["future"] = _get_executor().submit(_batch_llm_call, diag_list)
+    return True
+
+
+def _batch_llm_call(diag_list):
+    """executor 线程: 一次 complete 拿全部 scene gating → 填 _BATCH_MAP."""
+    global _BATCH_STATE
+    try:
+        from llm_client import ModelClient as _MC
+        _c = _LLM_CLIENT_CACHE["client"]
+        if _c is None:
+            _c = _MC.from_env()
+            _LLM_CLIENT_CACHE["client"] = _c
+        _raw = _c.complete("batch_gating", _BATCH_INSTRUCTIONS,
+                           {"scenes": diag_list}, schema=_BATCH_ADVICE_SCHEMA,
+                           budget=_cfg_batch_budget(), max_tokens_override=4000)
+        if isinstance(_raw, str):
+            import json as _j; _raw = _j.loads(_raw)
+        _items = _raw.get("scenes") if isinstance(_raw, dict) else None
+        if not isinstance(_items, list):
+            raise ValueError("batch response missing scenes array")
+        _n = 0
+        for _it in _items:
+            if not isinstance(_it, dict):
+                continue
+            _sid = _it.get("scene_id")
+            _w = _it.get("gate_w")
+            if not _sid or not isinstance(_w, list) or len(_w) < 4:
+                continue
+            _BATCH_MAP[str(_sid)] = {
+                "w": np.asarray(_w[:4], dtype=np.float64),
+                "b": float(_it.get("gate_b", 0.0)),
+                "p": float(_it.get("pressure_level", 0.0)),
+                "tabu_tenure": int(max(3, min(50, float(_it.get("tabu_tenure", 15))))),
+                "alpha": float(max(0.0, min(1.0, float(_it.get("alpha", 0.4))))),
+                "reasoning": str(_it.get("reasoning", "")),
+            }
+            _n += 1
+        return _n
+    except Exception:
+        # batch 失败 → 标记, 后续 scene 走 per-scene fallback 恢复 LLM 证据 (纪律1)
+        _BATCH_STATE["failed"] = True
+        return 0
+
+
+def _consume_batch(scene_name):
+    """process() 查 batch gating 结果. 返回 entry 或 None."""
+    return _BATCH_MAP.get(str(scene_name))
+
+
 def _cache_hit_rate():
     """调试: 报告缓存命中统计."""
     global _GATING_CACHE
@@ -4352,10 +4474,31 @@ def process(scene, mode):
         llm_reasoning = ""
         theta_raw = None
 
+        # ── v50 batch 模式: 优先查批量 LLM 结果 (单次调用覆盖全部 scene) ──
+        _mode_batch = os.environ.get("PROCESSOR_LLM_MODE", "per-scene") == "batch"
+        _batch_hit_applied = False
+        _bn = getattr(scene, "name", None)
+        if _mode_batch and _bn is not None:
+            _bh = _consume_batch(_bn)
+            if _bh is not None:
+                _live_gating = _default_gating(P, v, None)
+                _live_gating.w = _bh["w"].copy()
+                _live_gating.b = _bh["b"]
+                _live_gating.pressure_level = _bh["p"]
+                _live_gating.tabu_tenure = _bh["tabu_tenure"]
+                _live_gating.alpha = _bh["alpha"]
+                # ★ 纪律1: 审计链明文展示 batch 响应中本 scene 的 LLM 输出参数
+                llm_reasoning = (
+                    f"[v50 batch hit] gate_w={list(_bh['w'])} gate_b={_bh['b']}"
+                    f" pressure={_bh['p']} tabu_tenure={_bh['tabu_tenure']} alpha={_bh['alpha']}"
+                    f" | LLM reasoning: {_bh['reasoning']}"
+                )
+                _batch_hit_applied = True
+
         # ── v47 跨 scene 缓存: exact match + 余弦相似度检索 (论文经验复用) ──
         # v45 exact match (shape_key) → v47 升级: 同 shape 内 cosine sim ≥ 0.85 也复用.
         # 纪律1: 审计链必须展示 sim 分数 + match_type → 审查知道是复用哪个 scene 的 LLM 输出.
-        _cache_hit = _cache_lookup_gating(P, v)
+        _cache_hit = None if _batch_hit_applied else _cache_lookup_gating(P, v)
         if _cache_hit is not None:
             _live_gating = _default_gating(P, v, None)
             _live_gating.w = np.asarray(_cache_hit["w"], dtype=np.float64)
@@ -4467,7 +4610,13 @@ def process(scene, mode):
         # v45fix 最初"每个 scene 都 submit" 导致同 scene 跑 2 次 LLM (prefetch+fallback) → 时间翻倍!
         # 现在只在【prefetch 失败 + cache miss】时 submit fallback, 保证每个 scene 恰好 1 个 LLM 调用.
         _llm_future = None
-        _need_fallback = (not _prefetch_hit) and (not _cache_hit_applied)
+        # v50: batch 模式下 — future 在飞且未失败 → 等 batch (tabu1 后 poll); 否则 per-scene fallback
+        _batch_wait = False
+        if _mode_batch and not _batch_hit_applied and _BATCH_STATE.get("future") is not None:
+            if not _BATCH_STATE["failed"] and not _BATCH_STATE["future"].done():
+                _batch_wait = True
+        _need_fallback = ((not _prefetch_hit) and (not _cache_hit_applied)
+                          and (not _batch_hit_applied) and (not _batch_wait))
         if _need_fallback and not _force_fake and _llm_env_present:
             try:
                 _llm_executor = _get_executor()
@@ -4578,13 +4727,47 @@ def process(scene, mode):
         # ★ v44 关键改动: 先跑 tabu! 不等 LLM!
         # prefetch 命中 → LLM 已跑完 + 共享 gating 被热插拔完 → tabu 直接用真实门控 → 0ms wait
         # fallback      → executor 同时跑 LLM, 主线程 tabu 用启发式初始 gating → 80ms
-        _tabu1_dl = time.perf_counter() + 0.08
+        # ★ v50 提速 A: gating 已就绪 (batch/prefetch/cache hit) → 单段 tabu 120ms 替代 80+80 双段,
+        #   省掉 tabu 重启开销, 每 scene 省 40ms → 20 scene 省 0.8s 硬时间
+        _gating_ready = _batch_hit_applied or _prefetch_hit or _cache_hit_applied
+        _tabu1_dl = time.perf_counter() + (0.12 if _gating_ready else 0.08)
         result, _tscore, _ = _tabu_search(
             mg_result, P, v, _tabu1_dl,
             gating=_live_gating,  # ★ 共享 gating! 如果 executor 线程热插拔了, 每步 tabu 都能读到新值
             stall_limit=200,
         )
         _tabu1_elapsed = time.perf_counter() - _tabu1_dl
+
+        # ── 5b. v50 batch wait: batch LLM 未返回时等它 → 拿到本 scene 参数后跑一段 tabu ──
+        if _batch_wait:
+            try:
+                _BATCH_STATE["future"].result(timeout=_cfg_batch_budget())
+            except Exception:
+                pass
+            _bh = _consume_batch(_bn)
+            if _bh is not None:
+                _live_gating.w = _bh["w"].copy()
+                _live_gating.b = _bh["b"]
+                _live_gating.pressure_level = _bh["p"]
+                _live_gating.tabu_tenure = _bh["tabu_tenure"]
+                _live_gating.alpha = _bh["alpha"]
+                llm_reasoning = (
+                    f"[v50 batch late-hit] gate_w={list(_bh['w'])} gate_b={_bh['b']}"
+                    f" tabu_tenure={_bh['tabu_tenure']} alpha={_bh['alpha']}"
+                    f" | LLM reasoning: {_bh['reasoning']}"
+                )
+                _batch_hit_applied = True
+                result2, _tscore2, _ = _tabu_search(
+                    result, P, v, time.perf_counter() + 0.08,
+                    gating=_live_gating, stall_limit=200,
+                )
+                if _tscore2 > _tscore + 1e-9:
+                    result, _tscore = result2, _tscore2
+                    llm_reasoning += " | batch-gating tabu improved"
+                else:
+                    llm_reasoning += " | batch-gating tabu no-improve"
+            else:
+                llm_reasoning = "[v50 batch miss/timeout → heuristic]"
 
         # ── 5. poll executor: 如果 LLM 还没回, 等它回 → executor 已经热插拔 gating → 再跑一段 tabu ──
         if _llm_future is not None:

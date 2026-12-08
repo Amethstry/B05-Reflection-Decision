@@ -70,13 +70,25 @@ def run_batch(data_root: Path, out_dir: Path, processor: Processor | None) -> No
     results = {}
     _last_scene_idx = len(scenes) - 1
 
+    # ★ v50 batch 模式: PROCESSOR_LLM_MODE=batch 时单次 LLM 调用拿全部 scene 的 gating
+    # (慢 LLM 下 40s→15s; 单飞✅ 严格顺序✅ 逐 scene 输出✅). 返回 False 则走 per-scene prefetch.
+    _batch_mode = False
+    if _proc_mod is not None and len(scenes) > 0:
+        try:
+            _batch_fn = getattr(_proc_mod, "prefetch_batch_all", None)
+            if callable(_batch_fn):
+                _batch_mode = bool(_batch_fn(scenes))
+        except Exception:
+            _batch_mode = False
+
     # ★ 官方 Q&A 问题7 (P0 纪律): "需要逐个处理后立即输出每个结果, 不能最后一次输出10个文件,
     #   否则会影响时间得分" — 预先建好两个结果目录, 循环内每 scene 处理完立即原子写出.
     scene_io.prepare_output_dir(data_root, out_dir)
 
     # ★ v33 预取: 先 prefetch scene 0 (让它跑起来)，然后每轮 prefetch 下一个
     # processor.process(scene) 里 consume key=scene.name ↔ prefetch key=scene.name 对齐!
-    if _prefetch_fn is not None and len(scenes) > 0:
+    # ★ v50: batch 模式已单次提交全部 scene 的 LLM → 跳过逐 scene prefetch
+    if _prefetch_fn is not None and not _batch_mode and len(scenes) > 0:
         try:
             _prefetch_fn(scenes[0].data["P"], scenes[0].data["v"], key=scenes[0].name)
         except Exception:
@@ -84,7 +96,7 @@ def run_batch(data_root: Path, out_dir: Path, processor: Processor | None) -> No
 
     for _si, scene in enumerate(scenes):
         # 预取 scene si+1 (覆盖当前 scene norethink+rethink 的处理时间)
-        if _prefetch_fn is not None and _si < _last_scene_idx:
+        if _prefetch_fn is not None and not _batch_mode and _si < _last_scene_idx:
             try:
                 _next = scenes[_si + 1]
                 _prefetch_fn(_next.data["P"], _next.data["v"], key=_next.name)

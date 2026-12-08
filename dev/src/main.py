@@ -70,6 +70,10 @@ def run_batch(data_root: Path, out_dir: Path, processor: Processor | None) -> No
     results = {}
     _last_scene_idx = len(scenes) - 1
 
+    # ★ 官方 Q&A 问题7 (P0 纪律): "需要逐个处理后立即输出每个结果, 不能最后一次输出10个文件,
+    #   否则会影响时间得分" — 预先建好两个结果目录, 循环内每 scene 处理完立即原子写出.
+    scene_io.prepare_output_dir(data_root, out_dir)
+
     # ★ v33 预取: 先 prefetch scene 0 (让它跑起来)，然后每轮 prefetch 下一个
     # processor.process(scene) 里 consume key=scene.name ↔ prefetch key=scene.name 对齐!
     if _prefetch_fn is not None and len(scenes) > 0:
@@ -93,17 +97,21 @@ def run_batch(data_root: Path, out_dir: Path, processor: Processor | None) -> No
                 scene_io.check_result({"results": values}, scene.rows)
             except Exception as exc:
                 raise ProcessingError(f"{scene.name} [{mode}]: {exc}") from exc
-            # ★ 官方输出要求 1-indexed 目标编号; processor 内部 0-indexed, 输出 +1
+            # ★ 官方输出要求 1-indexed 目标编号 (官方 Q&A 问题6: 输出范围 1~N); processor 内部 0-indexed
             values_1based = [int(v) + 1 for v in values]
             results[mode, scene.name] = {"results": values_1based}
-    logger.info("Prepared %d results (%.3fs).", len(results), perf_counter() - started)
 
-    started = perf_counter()
-    scene_io.write_results(data_root, out_dir, results)
-    logger.info(
-        "Wrote %d files to %s (%d each in norethink and rethink, %.3fs).",
-        len(results), out_dir, len(scenes), perf_counter() - started,
-    )
+        # ★ 官方 Q&A 问题7 (P0 纪律): 该 scene 全部 mode 处理完 → 立即原子写出本 scene 结果!
+        # 之前是全部 10 个 scene 跑完后一次性 write_results — 直接违反官方规则, 影响时间得分.
+        # 现在逐 scene 流式输出 (write_scene_result 原子替换, evaluator 立即可见).
+        _t_write = perf_counter()
+        for mode in scene_io.RESULT_DIRS:
+            scene_io.write_scene_result(out_dir, mode, scene.name, results[mode, scene.name])
+        logger.info(
+            "Scene %s done: wrote %d files (%.3fs).",
+            scene.name, len(scene_io.RESULT_DIRS), perf_counter() - _t_write,
+        )
+    logger.info("Prepared %d results (%.3fs).", len(results), perf_counter() - started)
 
     # v31: 清理预取线程池
     if _shutdown_fn is not None:

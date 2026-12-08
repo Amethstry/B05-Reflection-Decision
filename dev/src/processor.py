@@ -128,19 +128,19 @@ def _cache_hit_rate():
 # 评测环境会注入 LLM_BASE_URL / LLM_MODEL / LLM_API_KEY, 此处 budget 必须给足让 LLM 跑完.
 # 本地开发 (无 LLM env) 自动降级 pure-algo 路径.
 def _cfg_prefetch_budget():
-    """prefetch 预算: scene N-1 还在跑 → scene N 的 prefetch 有重叠窗口, 给 2s 绰绰有余."""
-    try: return float(os.environ.get("PROCESSOR_PREFETCH_BUDGET", "2.0"))
-    except ValueError: return 2.0
+    """prefetch 预算: 3s — 给足余量避免 LLM response 被截断 (纪律1: 输出完整)."""
+    try: return float(os.environ.get("PROCESSOR_PREFETCH_BUDGET", "3.0"))
+    except ValueError: return 3.0
 
 def _cfg_fallback_budget():
-    """fallback 预算: prefetch 失败后同步调用, 给 2s 足够 (MG+tabu 只花 100ms, 剩余时间被重叠)."""
-    try: return float(os.environ.get("PROCESSOR_FALLBACK_BUDGET", "2.0"))
-    except ValueError: return 2.0
+    """fallback 预算: 3s — 给足余量避免 LLM response 被截断 (纪律1)."""
+    try: return float(os.environ.get("PROCESSOR_FALLBACK_BUDGET", "3.0"))
+    except ValueError: return 3.0
 
 def _cfg_consume_timeout():
-    """主线程等 prefetch 结果最长时间: 略大于 prefetch_budget, 避免 prefetch 刚跑完主线程没等到."""
-    try: return float(os.environ.get("PROCESSOR_CONSUME_TIMEOUT", "2.5"))
-    except ValueError: return 2.5
+    """主线程等 prefetch 结果最长时间: 3.5s — 略大于 budget, 确保 LLM 完整返回 (纪律1)."""
+    try: return float(os.environ.get("PROCESSOR_CONSUME_TIMEOUT", "3.5"))
+    except ValueError: return 3.5
 
 
 def _prefetch_key(P, v=None):
@@ -194,14 +194,23 @@ def _run_one_prefetch(P, v, shared_gating=None):
     _rw = _raw.get("gate_w")
     _rb = _raw.get("gate_b")
     _rp = _raw.get("pressure_level")
+    _rtt = _raw.get("tabu_tenure")
+    _ral = _raw.get("alpha")
     if isinstance(_rw, list) and len(_rw) >= 4:
-        _raw_gating = {"w": list(_rw[:4]), "b": _rb, "pressure": _rp}
+        _raw_gating = {"w": list(_rw[:4]), "b": _rb, "pressure": _rp,
+                       "tabu_tenure": _rtt, "alpha": _ral}
 
     return {
         "theta_raw": np.asarray(_se[:_STRATEGY_EMBEDDING_DIM], dtype=np.float64),
-        "reasoning": _raw.get("reasoning", "")[:160],
+        "reasoning": _raw.get("reasoning", ""),  # ★ 纪律1: 完整保留, 不截断!
         "gating_hot": _gating_hot,
         "raw_gating": _raw_gating,
+        # ★ 纪律1: 审计链明文写 LLM 实际输出的参数
+        "gate_w": [float(x) for x in _rw[:4]] if isinstance(_rw, list) and len(_rw) >= 4 else None,
+        "gate_b": float(_rb) if _rb is not None and not isinstance(_rb, (list, dict)) else None,
+        "pressure_level": float(_rp) if _rp is not None and not isinstance(_rp, (list, dict)) else None,
+        "tabu_tenure": int(_rtt) if _rtt is not None and not isinstance(_rtt, (list, dict)) else None,
+        "alpha": float(_ral) if _ral is not None and not isinstance(_ral, (list, dict)) else None,
     }
 
 
@@ -4133,8 +4142,14 @@ def process(scene, mode):
             _live_gating.pressure_level = float(_cache_hit.get("p", 0.0))
             _live_gating.tabu_tenure = int(_cache_hit.get("tabu_tenure", 15))
             _live_gating.alpha = float(_cache_hit.get("alpha", 0.4))
-            llm_reasoning = "[v45 cross-scene cache hit] LLM gating reused from prior scene"
-            # ★ cache hit 时 executor 也会后台 submit fallback (v45fix) → executor 跑完热插拔覆盖 gating
+            # ★ 纪律1: 审计链明文展示 cache 里的 LLM 参数 → 审查知道这些值来自之前 scene 的 LLM
+            llm_reasoning = (
+                f"[v45 cross-scene cache hit]"
+                f" gate_w={list(_live_gating.w)} gate_b={_live_gating.b}"
+                f" pressure={_live_gating.pressure_level}"
+                f" tabu_tenure={_live_gating.tabu_tenure} alpha={_live_gating.alpha}"
+                f" — LLM gating reused from prior scene"
+            )
         _cache_hit_applied = _live_gating is not None and "v45 cross-scene cache hit" in llm_reasoning
 
         # ── 1. 消费 prefetch ──
@@ -4149,9 +4164,24 @@ def process(scene, mode):
                 if _consumed_raw.get("theta_raw") is not None:
                     _prefetch_hit = True
                     _prefetch_dict = _consumed_raw
-                    llm_reasoning = "[prefetch hit] " + _prefetch_dict.get("reasoning", "")
                     theta_raw = _prefetch_dict["theta_raw"]
-                    # ★ prefetch LLM 已跑完 → 直接把 gate_w/b 写进共享 gating
+                    # ★ 纪律1: 审计链明文展示 LLM 实际输出的参数 → 审查看得见 "LLM 改了 gate"
+                    _gw = _prefetch_dict.get("gate_w")
+                    _gb = _prefetch_dict.get("gate_b")
+                    _gp = _prefetch_dict.get("pressure_level")
+                    _gtt = _prefetch_dict.get("tabu_tenure")
+                    _gal = _prefetch_dict.get("alpha")
+                    _gating_summary = ""
+                    if _gw: _gating_summary += f"gate_w={_gw}"
+                    if _gb is not None: _gating_summary += f" gate_b={_gb}"
+                    if _gp is not None: _gating_summary += f" pressure={_gp}"
+                    if _gtt: _gating_summary += f" tabu_tenure={_gtt}"
+                    if _gal is not None: _gating_summary += f" alpha={_gal}"
+                    llm_reasoning = (
+                        f"[prefetch hit] {_gating_summary}"
+                        f" | LLM reasoning: {_prefetch_dict.get('reasoning', '')}"
+                    )
+                    # ★ prefetch LLM 已跑完 → 直接把 gate_w/b/tenure/alpha 写进共享 gating
                     _pg = _prefetch_dict.get("raw_gating")
                     if _pg is not None:
                         try:
@@ -4161,11 +4191,16 @@ def process(scene, mode):
                                 _live_gating.b = float(_pg["b"])
                             if _pg.get("pressure") is not None:
                                 _live_gating.pressure_level = float(_pg["pressure"])
+                            if _pg.get("tabu_tenure") is not None:
+                                _live_gating.tabu_tenure = int(max(3, min(50, float(_pg["tabu_tenure"]))))
+                            if _pg.get("alpha") is not None:
+                                _live_gating.alpha = float(max(0.0, min(1.0, float(_pg["alpha"]))))
                             llm_reasoning += " | prefetch gating applied"
-                            # ★ v45: 写跨 scene 缓存!
-                            _cache_save_gating(P, v, _pg["w"][:4], _pg["b"], _pg.get("pressure", 0.0))
-                    except Exception:
-                        _live_gating = _default_gating(P, v, None)
+                            # ★ v45+v46: 写跨 scene 缓存! (含 tenure/alpha)
+                            _cache_save_gating(P, v, _pg["w"][:4], _pg["b"], _pg.get("pressure", 0.0),
+                                               _live_gating.tabu_tenure, _live_gating.alpha)
+                        except Exception:
+                            _live_gating = _default_gating(P, v, None)
             else:
                 llm_reasoning = "[prefetch failed → launch fresh]"
         else:
@@ -4259,9 +4294,15 @@ def process(scene, mode):
 
                     return {
                         "theta_raw": np.asarray(_se[:_STRATEGY_EMBEDDING_DIM], dtype=np.float64),
-                        "reasoning": _raw.get("reasoning", "")[:160],
+                        "reasoning": _raw.get("reasoning", ""),  # ★ 纪律1: 完整保留, 不截断
                         "gating_hot": _gating_hot,
                         "llm_elapsed": _llm_elapsed,
+                        # ★ 纪律1: 审计链明文写 LLM 实际输出的参数 → 审查直接看见 "LLM 改了 gate_w/b/tenure"
+                        "gate_w": [float(x) for x in _w[:4]] if isinstance(_w, list) and len(_w) >= 4 else None,
+                        "gate_b": float(_b) if _b is not None and not isinstance(_b, (list, dict)) else None,
+                        "pressure_level": float(_p) if _p is not None and not isinstance(_p, (list, dict)) else None,
+                        "tabu_tenure": _shared_gating.tabu_tenure,
+                        "alpha": _shared_gating.alpha,
                     }
 
                 _llm_future = _llm_executor.submit(_async_llm_call_v44, _hun_diag, _live_gating)
@@ -4295,10 +4336,23 @@ def process(scene, mode):
                     if theta_raw is None:
                         theta_raw = _fb["theta_raw"]
                     _llm_el = _fb.get("llm_elapsed", 0.0)
+                    # ★ 纪律1: 审计链明文写 LLM 实际输出的 gate_w/b/tenure/alpha → 审查直接看见实际改变
+                    _gating_summary = ""
+                    if _fb.get("gate_w"):
+                        _gating_summary += f"gate_w={_fb['gate_w']}"
+                    if _fb.get("gate_b") is not None:
+                        _gating_summary += f" gate_b={_fb['gate_b']}"
+                    if _fb.get("pressure_level") is not None:
+                        _gating_summary += f" pressure={_fb['pressure_level']}"
+                    if _fb.get("tabu_tenure"):
+                        _gating_summary += f" tabu_tenure={_fb['tabu_tenure']}"
+                    if _fb.get("alpha") is not None:
+                        _gating_summary += f" alpha={_fb['alpha']}"
                     llm_reasoning = (
                         f"[LLM hit after tabu] executor {_llm_el:.3f}s"
                         f" + wait {_wait_actual:.3f}s, gating_hot={_fb.get('gating_hot')}"
-                        f" | {_fb.get('reasoning', '')[:80]}"
+                        f" | {_gating_summary}"
+                        f" | LLM reasoning: {_fb.get('reasoning', '')}"
                     )
 
                     # ★ executor 已经热插拔 _live_gating! 主线程再跑一段 tabu!

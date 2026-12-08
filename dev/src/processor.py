@@ -121,21 +121,31 @@ def _cosine_sim(a, b):
 
 
 def _shape_cache_key(P, v=None):
-    """跨 scene 复用的形状 key: rows×cols — 硬约束, 只有同 shape 才允许相似复用."""
+    """shape 标签: rows×cols — 相似复用的硬约束 (tabu 拓扑必须一致)."""
     return f"{P.shape[0]}x{P.shape[1]}"
 
 
-def _cache_lookup_gating(P, v=None):
-    """v47: exact match + 余弦相似度检索, 带 similarity 分数.
+def _fine_cache_key(P, v=None):
+    """v48: 每 scene 细粒度 key — 同 shape 多 entry 共存, 相似检索才有意义.
+    (v47 bug: key 只有 rows×cols → 每 shape 仅 1 条 entry, similar 分支是死代码)"""
+    if v is None:
+        return f"{P.shape[0]}x{P.shape[1]}"
+    return (f"{P.shape[0]}x{P.shape[1]}_{int(v.sum())}"
+            f"_{float(P.mean()):.4f}_{float(P.std()):.4f}")
 
-    返回 dict (含 w/b/p/feat/sim/source_key) 或 None.
-    审计链能看到 sim 分数和来源 entry → 审查知道是复用哪个 scene 的 LLM 输出.
+
+def _cache_lookup_gating(P, v=None):
+    """v48: exact(fine key) → 同 shape 多 entry 中 cosine 相似检索 (GPTCache 式).
+
+    论文: GPT Semantic Cache (arXiv 2411.05276) — embedding 相似缓存, 68.8% 调用节省.
+    返回 dict (w/b/p/tenure/alpha/sim/match_type/source_key) 或 None.
     """
     global _GATING_CACHE
-    key = _shape_cache_key(P, v)
+    key = _fine_cache_key(P, v)
+    shape_tag = _shape_cache_key(P, v)
     cur_feat = _scene_feature_vector(P, v)
 
-    # 1. exact match (fast path)
+    # 1. exact match (fast path, 同一 scene 二次进入)
     entry = _GATING_CACHE.get(key)
     if entry is not None:
         entry["hits"] = entry.get("hits", 0) + 1
@@ -144,15 +154,12 @@ def _cache_lookup_gating(P, v=None):
                 "alpha": entry.get("alpha", 0.4),
                 "sim": 1.0, "source_key": key, "match_type": "exact"}
 
-    # 2. 相似检索 — 只扫同 shape 的 entries (硬约束: shape 变了 tabu 拓扑也变)
+    # 2. 相似检索 — 只扫同 shape 的 entries (rows×cols 硬约束)
     best_sim = -1.0
     best_entry = None
     best_key = None
     for ek, ev in _GATING_CACHE.items():
-        # 只有同 shape 才允许相似复用 (rows×cols 必须完全相同)
-        if ek != key:
-            continue
-        if ev.get("feat") is None:
+        if ev.get("shape") != shape_tag or ev.get("feat") is None:
             continue
         sim = _cosine_sim(cur_feat, ev["feat"])
         if sim > best_sim:
@@ -173,11 +180,12 @@ def _cache_lookup_gating(P, v=None):
 
 
 def _cache_save_gating(P, v, w, b, p=0.0, tabu_tenure=15, alpha=0.4):
-    """LLM 完成后写跨 scene 缓存 (v47 含特征向量用于相似检索)."""
+    """LLM 完成后写跨 scene 缓存 (v48: 细粒度 key + shape 标签)."""
     global _GATING_CACHE
-    key = _shape_cache_key(P, v)
+    key = _fine_cache_key(P, v)
     try:
         _GATING_CACHE[key] = {
+            "shape": _shape_cache_key(P, v),
             "w": np.asarray(w[:4], dtype=np.float64),
             "b": float(b),
             "p": float(p),
@@ -186,6 +194,54 @@ def _cache_save_gating(P, v, w, b, p=0.0, tabu_tenure=15, alpha=0.4):
             "feat": _scene_feature_vector(P, v),
             "hits": 0,
             "sim_hits": 0,
+        }
+    except Exception:
+        pass
+
+
+# ── v48 solution-level warm-start cache ──
+# 论文: ESTO (arXiv 2601.08663) elite solution injection warm start;
+#       QAP warm-started MCMC (arXiv 2604.20109) — 复用高质量解初始化搜索.
+# 每个 scene 独立评分 → 跨 scene 解复用合法; 复用前先在当前 scene 上评估, 择优.
+_SOLUTION_CACHE = {}  # {fine_key: {"solution": [int], "score": float, "shape": str, "feat": np.array, "hits": int}}
+
+
+def _solution_cache_lookup(P, v=None):
+    """v48: 解级 warm-start 检索 (exact → 同 shape cosine 相似)."""
+    global _SOLUTION_CACHE
+    key = _fine_cache_key(P, v)
+    shape_tag = _shape_cache_key(P, v)
+    entry = _SOLUTION_CACHE.get(key)
+    if entry is not None:
+        entry["hits"] = entry.get("hits", 0) + 1
+        return {"solution": list(entry["solution"]), "score": entry["score"],
+                "sim": 1.0, "source_key": key}
+    cur_feat = _scene_feature_vector(P, v)
+    best_sim, best_entry, best_key = -1.0, None, None
+    for ek, ev in _SOLUTION_CACHE.items():
+        if ev.get("shape") != shape_tag or ev.get("feat") is None:
+            continue
+        sim = _cosine_sim(cur_feat, ev["feat"])
+        if sim > best_sim:
+            best_sim, best_entry, best_key = sim, ev, ek
+    if best_entry is not None and best_sim >= _LLM_GATING_SIM_THRESHOLD:
+        best_entry["hits"] = best_entry.get("hits", 0) + 1
+        return {"solution": list(best_entry["solution"]), "score": best_entry["score"],
+                "sim": round(best_sim, 4), "source_key": best_key}
+    return None
+
+
+def _solution_cache_save(P, v, solution, score):
+    """v48: 最终解写入缓存 (下个相似 scene warm-start tabu)."""
+    global _SOLUTION_CACHE
+    key = _fine_cache_key(P, v)
+    try:
+        _SOLUTION_CACHE[key] = {
+            "solution": [int(x) for x in solution],
+            "score": float(score),
+            "shape": _shape_cache_key(P, v),
+            "feat": _scene_feature_vector(P, v),
+            "hits": 0,
         }
     except Exception:
         pass
@@ -4157,6 +4213,8 @@ def process(scene, mode):
         except Exception:
             ctx = None
 
+    llm_reasoning = ""  # v48: 审计链 (norethink 无 LLM; rethink 分支覆盖) — 出口统一落盘
+
     if mode == "norethink":
         # ★ v27: 极速方案 — Hungarian + marginal greedy, <50ms
         # PDF 官方评分: 速度分 = 排名制 (40 分), 效果分 = 4λ·P2/Ptotal (40 分)
@@ -4228,6 +4286,11 @@ def process(scene, mode):
                 f" tabu_tenure={_live_gating.tabu_tenure} alpha={_live_gating.alpha}"
             )
         _cache_hit_applied = _live_gating is not None and "v47 cache" in llm_reasoning
+
+        # ── v48 解级 warm-start: 同 shape 相似 scene 的历史最优解 → 在当前 scene 上评估择优 ──
+        # 论文 ESTO (2601.08663) / QAP warm-start MCMC (2604.20109): elite solution injection.
+        _sol_hit = _solution_cache_lookup(P, v)
+        _warm_note = ""
 
         # ── 1. 消费 prefetch ──
         # ★ v45: 如果 cache 命中 → 跳过 prefetch 等待! 因为 LLM gate_w/b 已经有了.
@@ -4393,6 +4456,23 @@ def process(scene, mode):
         # ── 4. MG (主线程, 20ms) ──
         mg_result = _marginal_greedy(P, v, max_passes=10, init=hun)
 
+        # ★ v48: 历史解在当前 scene 上的真实得分 vs MG — 择优作为 tabu1 起点 (warm start)
+        if _sol_hit is not None:
+            try:
+                _cand = np.asarray(_sol_hit["solution"], dtype=np.int64)
+                if _cand.shape[0] == P.shape[0]:
+                    _cand_sc = _destroyed_value(_cand, P, v)
+                    _mg_sc = _destroyed_value(mg_result, P, v)
+                    if _cand_sc > _mg_sc + 1e-9:
+                        mg_result = _cand
+                        _warm_note = (f" | [v48 warm-start] reused sol from {_sol_hit['source_key']}"
+                                      f" sim={_sol_hit['sim']} score_on_scene={_cand_sc:.1f} > MG {_mg_sc:.1f}")
+                    else:
+                        _warm_note = (f" | [v48 warm-start evaluated] from {_sol_hit['source_key']}"
+                                      f" sim={_sol_hit['sim']} score {_cand_sc:.1f} <= MG {_mg_sc:.1f}, kept MG")
+            except Exception:
+                _warm_note = ""
+
         # ★ v44 关键改动: 先跑 tabu! 不等 LLM!
         # prefetch 命中 → LLM 已跑完 + 共享 gating 被热插拔完 → tabu 直接用真实门控 → 0ms wait
         # fallback      → executor 同时跑 LLM, 主线程 tabu 用启发式初始 gating → 80ms
@@ -4466,6 +4546,8 @@ def process(scene, mode):
             if not llm_reasoning:
                 llm_reasoning = "[no LLM → heuristic theta]"
         theta = _theta_params(theta_raw)
+        # ★ v48: warm-start 审计注记 (poll/timeout 分支会覆盖 llm_reasoning, 此处统一追加)
+        llm_reasoning += _warm_note
 
         # ── 7. LNS + 保险 (不变) ──
         _dl_lns = time.perf_counter() + 0.001
@@ -4485,10 +4567,19 @@ def process(scene, mode):
         if _bscore > _tscore + 1e-9:
             result = baseline
             _tscore = _bscore
+        # ★ v48: 最终解写入解缓存 → 下个同 shape 相似 scene warm-start (ESTO/QAP 论文机制)
+        try:
+            _solution_cache_save(P, v, result, _tscore)
+        except Exception:
+            pass
         rounds = None
 
     if ctx:
         try:
+            # ★ v48 P0 fix: llm_reasoning 之前从未落盘 → 审查根本看不到 LLM 内容 (违反纪律1)!
+            # 现在统一写入 audit log: 完整 reasoning + gate 参数 + sim 分数 + warm-start 决策.
+            if llm_reasoning:
+                ctx.log.info("llm_audit", phase="llm", reasoning=llm_reasoning, mode=mode)
             if rounds:
                 for entry in rounds:                   # audit trail for reviewers
                     ctx.log.info("reflection_round", **entry)

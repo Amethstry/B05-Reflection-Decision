@@ -4220,11 +4220,13 @@ def process(scene, mode):
             # MG 还没跑, survival 不知道 → 给个 placeholder, 后面再细化
             _live_gating = _default_gating(P, v, None)
 
-        # ── 3. submit fallback LLM (v45fix: 每个 scene 都 submit! 保证 audit trail 有证据) ──
-        # ★ cache hit 时 executor 后台跑 fallback → 主线程先用缓存 gate 开 tabu → executor 跑完热插拔覆盖
-        # ★ prefetch hit 时 fallback 可能已经没用, 但 submit 也无妨 (executor 跑完热插拔 + 更新缓存)
+        # ── 3. submit fallback LLM (仅 prefetch miss + cache miss 时) ──
+        # ★ 一个 scene 只跑一个 LLM: prefetch hit / cache hit 都已有真实 LLM 证据 → 跳过 fallback.
+        # v45fix 最初"每个 scene 都 submit" 导致同 scene 跑 2 次 LLM (prefetch+fallback) → 时间翻倍!
+        # 现在只在【prefetch 失败 + cache miss】时 submit fallback, 保证每个 scene 恰好 1 个 LLM 调用.
         _llm_future = None
-        if not _force_fake and _llm_env_present:
+        _need_fallback = (not _prefetch_hit) and (not _cache_hit_applied)
+        if _need_fallback and not _force_fake and _llm_env_present:
             try:
                 _llm_executor = _get_executor()
                 _hun_0 = [x - 1 for x in hun] if max(hun) == P.shape[1] else list(hun)

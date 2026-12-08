@@ -1,0 +1,144 @@
+# B05 反思式决策 — 方案设计报告 (v50)
+
+> 参赛作品: 火力分配反思式决策系统 (dev/src)
+> 分支: `task/v42b-processor-speedup` → PR #13 → 队长仓库 `scscsc11/B05-Reflection-Decision`
+> 报告版本: 2026-12-08, 对应 commit 8749ccaa
+
+---
+
+## 1. 算法总架构
+
+### 1.1 双模式输出 (官方 p1 / p2)
+
+| 模式 | 算法 | 单 scene 耗时 | 角色 |
+|---|---|---|---|
+| **norethink (p1)** | Hungarian + Marginal Greedy | ~40ms | 初始解 (v27 实测毁伤 85.6%) |
+| **rethink (p2)** | LLM 门控禁忌搜索 + 解级 warm-start + LNS | ~145ms | **p1 的反思进化版** (官方 Q&A 问题1 合规) |
+
+**反思进化链 (问题1 要求)**: p2 以 p1 同源的 Hungarian 起点为基, 由 LLM 输出的门控参数
+(gate_w[4]/gate_b/pressure/tabu_tenure/alpha) 重塑禁忌搜索的每一步邻域选择,
+最终解与 p1 的差异可全部追溯到 LLM 反思输出 — audit log (`llm_audit` 事件) 逐 scene 记录
+LLM 完整 reasoning + 实际生效的门控参数 + warm-start 决策, 评审可逐条核对。
+
+### 1.2 LLM 参与链路 (纪律1: 有调用、有输出、不截断、看得见、真改变)
+
+```
+t=0    (可选 batch 模式) 单次 LLM 调用接收全部 20 scene 诊断 → 输出 20 组门控参数
+       或 (per-scene 模式, 默认) executor 后台接力 prefetch: scene N 处理期间预调 scene N+1 的 LLM
+每个 scene 的门控来源 (四级递进, 全部是 LLM 真实输出):
+  ① batch hit      — 共享 batch 响应中本 scene 的那组参数 (~0ms)
+  ② prefetch hit   — executor 已跑完的独立 LLM 调用 (~0ms)
+  ③ 相似缓存 hit   — 同 shape 内 cosine≥0.85 的历史 LLM 门控 (GPTCache 式, <1ms)
+  ④ fallback 调用  — 前三级全部 miss 时同步提交 (LLM 返回后热插拔覆盖)
+兜底: LLM 超时/失败 → audit 标记 + v49 unroll 网络 (后台从已跑 scene 蒸馏的读出矩阵) 供初始门控
+```
+
+**防截断三重保障**:
+- LLM_MAX_OUTPUT_TOKENS 默认 512 (单 scene 输出充分); batch 模式经 `max_tokens_override=4000` 显式放大
+- budget 为 HTTP 整体超时 (per-scene 3s / batch 30s): 要么完整 JSON 返回, 要么整体失败 — 不存在半截输出
+- reasoning 全程不截断落盘 (v48 修复: `llm_audit` 事件写入 audit log)
+
+**纪律2 (严格顺序)**: `main.py` 逐 scene 串行 — scene N 的 norethink+rethink 完成并立即原子写出文件后,
+才进入 scene N+1。executor 的 LLM 预取仅是后台参数获取, 不改变处理顺序。
+
+### 1.3 禁忌搜索 × 门控网络耦合
+
+LLM 输出的 gate_w[4]/gate_b 作用于每一步邻域评估:
+
+```
+G[i][j] = sigmoid(gate_w[0]·P[i][j] + gate_w[1]·v[j]·s[j]
+                  + gate_w[2]·δ(x[i]==j) + gate_w[3]·tabu_norm[i][j] + gate_b)
+```
+
+Python GIL 保证 executor 线程热插拔共享 TabuGating 对象的原子性 — 主线程 tabu 每步读最新值。
+v46 起 LLM 还直接调控 `tabu_tenure` (禁忌表长 3~50) 与 `alpha` (剪枝强度 0~1)。
+
+---
+
+## 2. 速度设计 (官方 Q&A 问题2: 排行榜 = 效果分 + 时间分)
+
+### 2.1 时间模型 (20 scenes 总时长)
+
+| LLM p50 | per-scene 模式 (默认) | batch 模式 | 队长基线 |
+|---|---|---|---|
+| ≤ 220ms | **≈ 4.3s** (LLM 全重叠) | 不适用 | ≈ 600s |
+| 1s | ≈ 20.5s | ≈ 24s (不划算) | ≈ 600s |
+| 2s | ≈ 40.5s | **≈ 24.7s** (切换) | ≈ 600s |
+| 3s | ≈ 60.5s | **≈ 24.7s** | ≈ 600s |
+
+- per-scene 公式: `max(4.2s 硬处理, 20×L) + 0.5s 写文件`
+- batch 公式: `4000 tokens ÷ 生成速率 + 0.5s + 4.2s`; **切换阈值 L > 1.2s**
+- 硬处理构成: norethink 0.8s + rethink 20×145ms (单段 tabu 120ms, gating 就绪时免去双段重启) + 写文件
+
+### 2.2 官方 Q&A 问题7 合规 (逐 scene 流式输出)
+
+`main.py`: `prepare_output_dir` 预建目录 → 每 scene 两个 mode 处理完立即
+`write_scene_result` 原子写出 (`mkstemp + os.replace`, evaluator 即刻可见完整文件)。
+不一次性输出 10 个文件 — 时间得分按每个结果的产出时刻计。
+
+---
+
+## 3. 经验复用与知识库 (官方 Q&A 问题4 合规声明)
+
+| 机制 | 来源 | 说明 |
+|---|---|---|
+| `_GATING_CACHE` 相似缓存 | 比赛运行时自积累 | 同 shape scene 的 LLM 门控输出, cosine 相似检索 (GPT Semantic Cache, arXiv 2411.05276 验证路线) |
+| `_SOLUTION_CACHE` 解级 warm-start | 比赛运行时自积累 | 历史最优解注入新 scene (ESTO arXiv 2601.08663 / QAP warm-start arXiv 2604.20109 机制) |
+| `_REFLECTION_KB` 反思知识图谱 | 比赛运行时自积累 | scene 签名 → 反思记录/冲突检测/跨场景迁移 |
+| `_SOLUTION_CACHE` 之外的 SQLite experience_store | 比赛运行时自积累 | 版本化 lesson, 无任何外部数据 |
+
+**知识库来源声明**: 全部知识条目由本程序在比赛运行期间对 LLM 输出与搜索结果的记录自举生成,
+不包含任何预训练权重、外部语料或版权数据 (问题4 合规)。
+
+---
+
+## 4. 官方 Q&A 八条合规对照 (2026-12-08 办公室答复)
+
+| # | 规则 | 落实 |
+|---|---|---|
+| 1 | p2 须由 p1 算法反思进化 | rethink 反思链 + `llm_audit` 逐条追溯 (§1.1) |
+| 2 | 排行榜含时间分 | §2 速度设计 (100×+ 提速) |
+| 3 | qwen API / 极智助手 | `LLM_BASE_URL/MODEL/API_KEY` 环境变量, 兼容 OpenAI 协议 |
+| 4 | 知识库须说明来源 | §3 声明 (运行时自举, 无外部数据) |
+| 5 | 任务一场景规范 | 不涉及本仓库 (任务二代码) |
+| 6 | 输出范围 1~N | `main.py` +1 转换 |
+| 7 | 逐个处理立即输出 | `write_scene_result` 原子流式 (§2.2) |
+| 8 | 榜单周五 10:00 | 流程信息 |
+
+---
+
+## 5. 版本演进摘要 (PR #13)
+
+| 版本 | 内容 |
+|---|---|
+| v42b→v43 | LLM budget 0.01s 硬编码修复 (LLM 此前从未真实执行) |
+| v44 | 双映射热插拔: executor 线程直写共享 TabuGating |
+| v45 | 跨 scene LLM 门控缓存 |
+| v46 | LLM 动态调控 tabu_tenure/alpha |
+| v47/v48 | 相似缓存 (cosine) + 解级 warm-start + llm_audit 落盘 (P0 修复) |
+| v49 | 算法展开: 后台蒸馏读出网络 (amortized optimization) |
+| 规则7修复 | 逐 scene 流式输出 (对齐主干, 消除批量写退化) |
+| v50 | batch LLM 模式 (慢 LLM 40s→25s) + gating 就绪单段 tabu (-0.8s) |
+
+## 6. 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `LLM_BASE_URL` / `LLM_MODEL` / `LLM_API_KEY` | 必填 | 评测注入 |
+| `LLM_MAX_OUTPUT_TOKENS` | 512 | 单 scene 输出上限 |
+| `LLM_TIMEOUT_SECONDS` | 120 | HTTP 硬超时 |
+| `PROCESSOR_LLM_MODE` | per-scene | `batch` = 单次调用覆盖全部 scene |
+| `PROCESSOR_BATCH_BUDGET` | 30s | batch 调用整体预算 (防截断) |
+| `PROCESSOR_PREFETCH_BUDGET` / `PROCESSOR_FALLBACK_BUDGET` | 3.0s | per-scene LLM 预算 |
+| `PROCESSOR_CONSUME_TIMEOUT` | 3.5s | prefetch 等待上限 |
+| `PROCESSOR_FAKE_LLM=1` | — | 本地无 LLM 联调 |
+
+## 7. 队长验证清单
+
+```bash
+python -m py_compile dev/src/processor.py dev/src/main.py dev/src/llm_client.py   # 语法
+python dev/llm_probe.py                                                            # 实测 LLM p50
+python dev/src/main.py --task all                                                  # 全量跑
+# 检查每个 scene: audit log 含 llm_audit 事件 (完整 reasoning + gate 参数)
+# p50 > 1.2s 时加测: PROCESSOR_LLM_MODE=batch PROCESSOR_BATCH_BUDGET=30 python dev/src/main.py --task all
+```

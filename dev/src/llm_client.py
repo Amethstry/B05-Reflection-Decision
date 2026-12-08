@@ -57,6 +57,24 @@ class RejectRedirects(HTTPRedirectHandler):
         return None
 
 
+_OPENER = None  # ★ v42: 进程级缓存 opener — ssl 上下文 + CA 证书链只加载一次
+
+
+def _get_opener():
+    """★ v42 性能: build_opener 每请求重建会重复加载系统 CA 证书 (30-50ms CPU 且持 GIL,
+    拖慢等待 LLM 的主线程 numpy 循环)。缓存 opener + 预建 ssl 上下文, 一次构建全场复用。"""
+    global _OPENER
+    if _OPENER is None:
+        try:
+            import ssl as _ssl
+            from urllib.request import HTTPSHandler
+            _ctx = _ssl.create_default_context()
+            _OPENER = build_opener(RejectRedirects(), HTTPSHandler(context=_ctx))
+        except Exception:
+            _OPENER = build_opener(RejectRedirects())
+    return _OPENER
+
+
 def parse_json(payload):
     return json.loads(payload, parse_constant=reject_json_constant, object_pairs_hook=unique_object)
 
@@ -195,7 +213,7 @@ class ModelClient:
         deadline = monotonic() + timeout
         raw = bytearray()
         try:
-            with build_opener(RejectRedirects()).open(request, timeout=timeout) as response:
+            with _get_opener().open(request, timeout=timeout) as response:
                 while True:
                     chunk = response.read1(16_384)
                     if monotonic() >= deadline:

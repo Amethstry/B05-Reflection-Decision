@@ -23,14 +23,15 @@ LLM 完整 reasoning + 实际生效的门控参数 + warm-start 决策, 评审�
 ### 1.2 LLM 参与链路 (纪律1: 有调用、有输出、不截断、看得见、真改变)
 
 ```
-t=0    (可选 batch 模式) 单次 LLM 调用接收全部 20 scene 诊断 → 输出 20 组门控参数
-       或 (per-scene 模式, 默认) executor 后台接力 prefetch: scene N 处理期间预调 scene N+1 的 LLM
-每个 scene 的门控来源 (四级递进, 全部是 LLM 真实输出):
-  ① batch hit      — 共享 batch 响应中本 scene 的那组参数 (~0ms)
-  ② prefetch hit   — executor 已跑完的独立 LLM 调用 (~0ms)
-  ③ 相似缓存 hit   — 同 shape 内 cosine≥0.85 的历史 LLM 门控 (GPTCache 式, <1ms)
-  ④ fallback 调用  — 前三级全部 miss 时同步提交 (LLM 返回后热插拔覆盖)
-兜底: LLM 超时/失败 → audit 标记 + v49 unroll 网络 (后台从已跑 scene 蒸馏的读出矩阵) 供初始门控
+★ v51 纪律 (2026-12-08 拍板): LLM 全程只调 1 次 — batch 单请求接收全部 20 scene 诊断,
+输出 20 组门控参数 (每 scene 专属一组); 后续 scene 直接复用, 不再逐 scene 调用.
+门控来源递进 (batch miss 时走兜底链, 均为非 LLM 调用, 审计可查):
+  ① batch hit    — batch 响应中本 scene 的专属参数 (~0ms, 主链)
+  ② 相似缓存 hit — 同 shape 内 cosine≥0.85 的历史 LLM 门控 (GPTCache 式, <1ms)
+  ③ unroll 网络  — 后台从已跑 scene 蒸馏的读出矩阵 (~1µs)
+  ④ 启发式默认   — 最终兜底
+batch 调用失败自动重试 1 次 (全程最多 2 个 request); 两次都失败 → 全程走兜底链,
+审计标记 [v50 batch miss/timeout → cache/unroll/heuristic (v51 discipline)].
 ```
 
 **防截断三重保障**:
@@ -57,18 +58,16 @@ v46 起 LLM 还直接调控 `tabu_tenure` (禁忌表长 3~50) 与 `alpha` (剪�
 
 ## 2. 速度设计 (官方 Q&A 问题2: 排行榜 = 效果分 + 时间分)
 
-### 2.1 时间模型 (20 scenes 总时长)
+### 2.1 时间模型 (20 scenes 总时长, v51 纪律: 1 次 batch 调用为主链)
 
-| LLM p50 | per-scene 模式 (默认) | batch 模式 | 队长基线 |
-|---|---|---|---|
-| ≤ 220ms | **≈ 4.3s** (LLM 全重叠) | 不适用 | ≈ 600s |
-| 1s | ≈ 20.5s | ≈ 24s (不划算) | ≈ 600s |
-| 2s | ≈ 40.5s | **≈ 24.7s** (切换) | ≈ 600s |
-| 3s | ≈ 60.5s | **≈ 24.7s** | ≈ 600s |
+| 场景 | v51 总时长 | 队长基线 |
+|---|---|---|
+| LLM 快 (生成 ≥200 tok/s) | **≈ T_batch + 4.2s** (4000 tok ÷ 速率 + 0.5s + 4.2s) | ≈ 600s |
+| LLM p50 = 2s (≈200 tok/s) | **≈ 24.7s** | ≈ 600s |
+| batch 失败 (重试 1 次仍败) | **≈ 4.7s** (启发式兜底, 无 LLM 等待) | ≈ 600s |
 
-- per-scene 公式: `max(4.2s 硬处理, 20×L) + 0.5s 写文件`
-- batch 公式: `4000 tokens ÷ 生成速率 + 0.5s + 4.2s`; **切换阈值 L > 1.2s**
-- 硬处理构成: norethink 0.8s + rethink 20×145ms (单段 tabu 120ms, gating 就绪时免去双段重启) + 写文件
+- 公式: `T_batch(4000 tok 生成) + 4.2s 硬处理 + 0.5s 写文件`; LLM 时间只出现 1 次, 不随 scene 数增长
+- 旧 per-scene 模式 (20 次调用) 保留为兼容路径, 显式 `PROCESSOR_LLM_MODE=per-scene` 才启用
 
 ### 2.2 官方 Q&A 问题7 合规 (逐 scene 流式输出)
 
@@ -119,6 +118,7 @@ v46 起 LLM 还直接调控 `tabu_tenure` (禁忌表长 3~50) 与 `alpha` (剪�
 | v49 | 算法展开: 后台蒸馏读出网络 (amortized optimization) |
 | 规则7修复 | 逐 scene 流式输出 (对齐主干, 消除批量写退化) |
 | v50 | batch LLM 模式 (慢 LLM 40s→25s) + gating 就绪单段 tabu (-0.8s) |
+| **v51** | **纪律变更: LLM 全程只调 1 次 (batch 覆盖全部 scene), 后续直接复用; miss 走 cache/unroll/启发式兜底, 废除 per-scene 调用; batch 默认模式** |
 
 ## 6. 环境变量
 

@@ -387,7 +387,7 @@ def prefetch_batch_all(scenes):
     返回 True=已提交 batch (main.py 跳过逐 scene prefetch); False=走 per-scene 模式.
     """
     global _BATCH_STATE
-    if os.environ.get("PROCESSOR_LLM_MODE", "per-scene") != "batch":
+    if os.environ.get("PROCESSOR_LLM_MODE", "batch") != "batch":
         return False
     if _BATCH_STATE["submitted"]:
         return True
@@ -412,44 +412,50 @@ def prefetch_batch_all(scenes):
 
 
 def _batch_llm_call(diag_list):
-    """executor 线程: 一次 complete 拿全部 scene gating → 填 _BATCH_MAP."""
+    """executor 线程: 一次 complete 拿全部 scene gating → 填 _BATCH_MAP.
+
+    ★ 新纪律 (2026-12-08): LLM 全程只允许这一处调用 (失败自动重试 1 次, 共最多 2 个 request;
+      两次都失败 → 全程 cache/unroll/heuristic 兜底, 绝不做 per-scene 逐个调用).
+    """
     global _BATCH_STATE
-    try:
-        from llm_client import ModelClient as _MC
-        _c = _LLM_CLIENT_CACHE["client"]
-        if _c is None:
-            _c = _MC.from_env()
-            _LLM_CLIENT_CACHE["client"] = _c
-        _raw = _c.complete("batch_gating", _BATCH_INSTRUCTIONS,
-                           {"scenes": diag_list}, schema=_BATCH_ADVICE_SCHEMA,
-                           budget=_cfg_batch_budget(), max_tokens_override=4000)
-        if isinstance(_raw, str):
-            import json as _j; _raw = _j.loads(_raw)
-        _items = _raw.get("scenes") if isinstance(_raw, dict) else None
-        if not isinstance(_items, list):
-            raise ValueError("batch response missing scenes array")
-        _n = 0
-        for _it in _items:
-            if not isinstance(_it, dict):
-                continue
-            _sid = _it.get("scene_id")
-            _w = _it.get("gate_w")
-            if not _sid or not isinstance(_w, list) or len(_w) < 4:
-                continue
-            _BATCH_MAP[str(_sid)] = {
-                "w": np.asarray(_w[:4], dtype=np.float64),
-                "b": float(_it.get("gate_b", 0.0)),
-                "p": float(_it.get("pressure_level", 0.0)),
-                "tabu_tenure": int(max(3, min(50, float(_it.get("tabu_tenure", 15))))),
-                "alpha": float(max(0.0, min(1.0, float(_it.get("alpha", 0.4))))),
-                "reasoning": str(_it.get("reasoning", "")),
-            }
-            _n += 1
-        return _n
-    except Exception:
-        # batch 失败 → 标记, 后续 scene 走 per-scene fallback 恢复 LLM 证据 (纪律1)
-        _BATCH_STATE["failed"] = True
-        return 0
+    for _attempt in (1, 2):
+        try:
+            from llm_client import ModelClient as _MC
+            _c = _LLM_CLIENT_CACHE["client"]
+            if _c is None:
+                _c = _MC.from_env()
+                _LLM_CLIENT_CACHE["client"] = _c
+            _raw = _c.complete("batch_gating", _BATCH_INSTRUCTIONS,
+                               {"scenes": diag_list}, schema=_BATCH_ADVICE_SCHEMA,
+                               budget=_cfg_batch_budget(), max_tokens_override=4000)
+            if isinstance(_raw, str):
+                import json as _j; _raw = _j.loads(_raw)
+            _items = _raw.get("scenes") if isinstance(_raw, dict) else None
+            if not isinstance(_items, list):
+                raise ValueError("batch response missing scenes array")
+            _n = 0
+            for _it in _items:
+                if not isinstance(_it, dict):
+                    continue
+                _sid = _it.get("scene_id")
+                _w = _it.get("gate_w")
+                if not _sid or not isinstance(_w, list) or len(_w) < 4:
+                    continue
+                _BATCH_MAP[str(_sid)] = {
+                    "w": np.asarray(_w[:4], dtype=np.float64),
+                    "b": float(_it.get("gate_b", 0.0)),
+                    "p": float(_it.get("pressure_level", 0.0)),
+                    "tabu_tenure": int(max(3, min(50, float(_it.get("tabu_tenure", 15))))),
+                    "alpha": float(max(0.0, min(1.0, float(_it.get("alpha", 0.4))))),
+                    "reasoning": str(_it.get("reasoning", "")),
+                }
+                _n += 1
+            return _n
+        except Exception:
+            if _attempt == 2:
+                _BATCH_STATE["failed"] = True   # 两次都失败 → 兜底链 (无 per-scene 调用)
+            continue
+    return 0
 
 
 def _consume_batch(scene_name):
@@ -4474,8 +4480,8 @@ def process(scene, mode):
         llm_reasoning = ""
         theta_raw = None
 
-        # ── v50 batch 模式: 优先查批量 LLM 结果 (单次调用覆盖全部 scene) ──
-        _mode_batch = os.environ.get("PROCESSOR_LLM_MODE", "per-scene") == "batch"
+        # ── v51 新纪律: LLM 全程只调 1 次 (batch 覆盖全部 scene), 后续 scene 直接复用 ──
+        _mode_batch = os.environ.get("PROCESSOR_LLM_MODE", "batch") != "per-scene"
         _batch_hit_applied = False
         _bn = getattr(scene, "name", None)
         if _mode_batch and _bn is not None:
@@ -4610,13 +4616,17 @@ def process(scene, mode):
         # v45fix 最初"每个 scene 都 submit" 导致同 scene 跑 2 次 LLM (prefetch+fallback) → 时间翻倍!
         # 现在只在【prefetch 失败 + cache miss】时 submit fallback, 保证每个 scene 恰好 1 个 LLM 调用.
         _llm_future = None
-        # v50: batch 模式下 — future 在飞且未失败 → 等 batch (tabu1 后 poll); 否则 per-scene fallback
+        # ★ v51 新纪律 (2026-12-08): batch 是唯一的 LLM 调用, miss 的 scene 用
+        #   cache(v47) → unroll(v49) → 启发式 兜底, 禁止 per-scene 逐个调用.
         _batch_wait = False
         if _mode_batch and not _batch_hit_applied and _BATCH_STATE.get("future") is not None:
             if not _BATCH_STATE["failed"] and not _BATCH_STATE["future"].done():
                 _batch_wait = True
-        _need_fallback = ((not _prefetch_hit) and (not _cache_hit_applied)
-                          and (not _batch_hit_applied) and (not _batch_wait))
+        if _mode_batch:
+            _need_fallback = False   # ★ batch 模式禁止 per-scene LLM 调用 (新纪律)
+        else:
+            _need_fallback = ((not _prefetch_hit) and (not _cache_hit_applied)
+                              and (not _batch_hit_applied) and (not _batch_wait))
         if _need_fallback and not _force_fake and _llm_env_present:
             try:
                 _llm_executor = _get_executor()
@@ -4767,7 +4777,8 @@ def process(scene, mode):
                 else:
                     llm_reasoning += " | batch-gating tabu no-improve"
             else:
-                llm_reasoning = "[v50 batch miss/timeout → heuristic]"
+                llm_reasoning = ("[v50 batch miss/timeout → cache/unroll/heuristic "
+                                 "(v51 discipline: no per-scene LLM call)]")
 
         # ── 5. poll executor: 如果 LLM 还没回, 等它回 → executor 已经热插拔 gating → 再跑一段 tabu ──
         if _llm_future is not None:

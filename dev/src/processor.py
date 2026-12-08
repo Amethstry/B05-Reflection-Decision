@@ -91,10 +91,14 @@ def _prefetch_key(P, v=None):
     return f"{P.shape[0]}x{P.shape[1]}_{int(v.sum()) if v is not None else '?'}"
 
 
-def _run_one_prefetch(P, v):
-    """实际执行一次 LLM 调用 (prefetch 线程, scene 还没到达, 有重叠窗口),
-    返回 (theta_raw, reasoning) 或抛异常.
-    ★ 必须给足 budget 让 LLM 真实执行 — 赛题硬合规要求 LLM 反思链影响结果.
+def _run_one_prefetch(P, v, shared_gating=None):
+    """prefetch 线程执行一次 LLM 调用, 真实输出 theta + gate_w/b.
+
+    v44 动态双映射: 如果 shared_gating 传入, LLM 返回后直接热更新它的
+    .w / .b / .pressure_level —— 主线程 tabu 每步 gating.isomorphic_bias()
+    自然读到最新值 (Python GIL 保证属性绑定原子性, 线程安全).
+
+    返回: {"theta_raw": ..., "reasoning": ..., "gating_hot": True/False}
     """
     from llm_client import ModelClient as _MC
     _c = _MC.from_env()
@@ -110,8 +114,39 @@ def _run_one_prefetch(P, v):
     _se = _raw.get("strategy_embedding")
     if not _se or len(_se) < _STRATEGY_EMBEDDING_DIM:
         raise ValueError(f"bad emb: {_se}")
-    return (np.asarray(_se[:_STRATEGY_EMBEDDING_DIM], dtype=np.float64),
-            _raw.get("reasoning", "")[:160])
+
+    # ★ v44 热插拔: 把 LLM 输出的 gate_w/b/pressure 直接写到共享对象
+    _gating_hot = False
+    _raw_gating = None  # 原始 LLM 输出 (gate_w/b/pressure), 消费方直接用
+    if shared_gating is not None:
+        try:
+            _w = _raw.get("gate_w")
+            if isinstance(_w, list) and len(_w) >= 4:
+                shared_gating.w = np.asarray(_w[:4], dtype=np.float64)
+                _gating_hot = True
+            _b = _raw.get("gate_b")
+            if _b is not None and not isinstance(_b, (list, dict)):
+                shared_gating.b = float(_b)
+                _gating_hot = True
+            _p = _raw.get("pressure_level")
+            if _p is not None and not isinstance(_p, (list, dict)):
+                shared_gating.pressure_level = float(_p)
+                _gating_hot = True
+        except Exception:
+            _gating_hot = False
+    # 无论热插拔有没有成功, 都把原始 LLM 输出的 gating 字段带上
+    _rw = _raw.get("gate_w")
+    _rb = _raw.get("gate_b")
+    _rp = _raw.get("pressure_level")
+    if isinstance(_rw, list) and len(_rw) >= 4:
+        _raw_gating = {"w": list(_rw[:4]), "b": _rb, "pressure": _rp}
+
+    return {
+        "theta_raw": np.asarray(_se[:_STRATEGY_EMBEDDING_DIM], dtype=np.float64),
+        "reasoning": _raw.get("reasoning", "")[:160],
+        "gating_hot": _gating_hot,
+        "raw_gating": _raw_gating,
+    }
 
 
 def _chain_callback(finished_future):
@@ -4018,12 +4053,46 @@ def process(scene, mode):
         #   Hun 起点让 MG 收敛更快 (耗时持平) + 毁伤更高; prompt/baseline 免重复计算
         hun = _hungarian_plus(P, v)
 
-        # ── 1. 先尝试消费上一个 scene 的预取槽 ──
-        # scene.name 在 process(scene) 里可用 → 精确 key, 避免 shape 碰撞
+        # ── v44 动态双映射: 共享 gating 对象 ──
+        # Python GIL 保证属性绑定原子性 → executor 线程改 .w/.b/.pressure_level,
+        # 主线程 tabu 每步 gating.isomorphic_bias() 立即读到新值 → 线程安全无锁.
+        # 原理:
+        #   prefetch 命中 → LLM 在 scene 到达前已热插拔完 → tabu 用 LLM 门控 → 0ms wait + 100ms
+        #   fallback      → submit → MG(20) → tabu1(80, 启发式) → poll LLM
+        #                    → LLM 回了就热插拔 → tabu2(80, LLM 门控) → LLM 真影响 tabu
+        #                    → LLM 慢就等 max(CONSUME_TIMEOUT - 80ms, 0)
+        _live_gating = None
+
+        # ── 1. 消费 prefetch ──
         _scene_name = getattr(scene, "name", None) or _prefetch_key(P, v)
-        _consumed = _consume_prefetch(P, v, key=_scene_name)  # (theta_raw, reasoning) 或 None
-        theta_raw = None
-        llm_reasoning = ""
+        _prefetch_hit = False
+        _prefetch_dict = None
+
+        _consumed_raw = _consume_prefetch(P, v, key=_scene_name)  # v44: 返回 dict 或 None
+        if _consumed_raw is not None and isinstance(_consumed_raw, dict):
+            if _consumed_raw.get("theta_raw") is not None:
+                _prefetch_hit = True
+                _prefetch_dict = _consumed_raw
+                llm_reasoning = "[prefetch hit] " + _prefetch_dict.get("reasoning", "")
+                theta_raw = _prefetch_dict["theta_raw"]
+                # ★ prefetch LLM 已跑完 → 直接把 gate_w/b 写进共享 gating
+                _pg = _prefetch_dict.get("raw_gating")
+                if _pg is not None:
+                    try:
+                        _live_gating = _default_gating(P, v, None)
+                        _live_gating.w = np.asarray(_pg["w"][:4], dtype=np.float64)
+                        if _pg.get("b") is not None:
+                            _live_gating.b = float(_pg["b"])
+                        if _pg.get("pressure") is not None:
+                            _live_gating.pressure_level = float(_pg["pressure"])
+                        llm_reasoning += " | prefetch gating applied"
+                    except Exception:
+                        _live_gating = _default_gating(P, v, None)
+            else:
+                llm_reasoning = "[prefetch failed → launch fresh]"
+        else:
+            llm_reasoning = ""
+            theta_raw = None
 
         _force_fake = os.environ.get("PROCESSOR_FAKE_LLM") == "1"
         _llm_env_present = (
@@ -4033,36 +4102,30 @@ def process(scene, mode):
             and os.environ.get("LLM_API_KEY", "").strip()
         )
 
-        if _consumed is not None:
-            if _consumed[0] is not None:
-                # 预取成功拿到 θ — 0ms! 直接用
-                theta_raw, llm_reasoning = _consumed
-                llm_reasoning = "[prefetch hit] " + llm_reasoning
-            else:
-                # 预取内部失败 (返回 None) → 当作没预取, 自己重新发
-                llm_reasoning = "[prefetch failed → launch fresh]"
-                _consumed = None
+        # ── 2. 构造启发式共享 gating (如果 prefetch 没命中) ──
+        if _live_gating is None:
+            # MG 还没跑, survival 不知道 → 给个 placeholder, 后面再细化
+            _live_gating = _default_gating(P, v, None)
 
-        # ── 2. 没预取 → 自适应异步 LLM (v31: 8s budget 让 LLM 真跑完) ──
+        # ── 3. submit fallback LLM (如果 prefetch 没命中) ──
         _llm_future = None
-
-        if theta_raw is None and not _force_fake and _llm_env_present:
+        if not _prefetch_hit and not _force_fake and _llm_env_present:
             try:
-                _llm_executor = _get_executor()  # ★ 复用全局!
+                _llm_executor = _get_executor()
                 _hun_0 = [x - 1 for x in hun] if max(hun) == P.shape[1] else list(hun)
                 _hun_diag = _scene_diagnostics(P, v, _hun_0)
 
-                def _async_llm_call(_diag):
+                def _async_llm_call_v44(_diag, _shared_gating):
                     from llm_client import ModelClient as _MC
-                    # ★ v42: 进程级缓存 ModelClient (环境变量运行期不变, 免每场景重建)
                     _c = _LLM_CLIENT_CACHE["client"]
                     if _c is None:
                         _c = _MC.from_env()
                         _LLM_CLIENT_CACHE["client"] = _c
-                    # ★ fallback 预算: 给足让 LLM 真实执行 — 赛题硬合规 (LLM 反思必须影响结果)
+                    _t0 = time.perf_counter()
                     _raw = _c.complete("phase_b_theta_update",
                                         _REFLECT_INSTRUCTIONS, _diag,
                                         schema=_ADVICE_SCHEMA, budget=_cfg_fallback_budget())
+                    _llm_elapsed = time.perf_counter() - _t0
                     if isinstance(_raw, str):
                         import json as _j; _raw = _j.loads(_raw)
                     if not isinstance(_raw, dict):
@@ -4070,60 +4133,106 @@ def process(scene, mode):
                     _se = _raw.get("strategy_embedding")
                     if not _se or len(_se) < _STRATEGY_EMBEDDING_DIM:
                         raise ValueError(f"bad emb: {_se}")
-                    return (np.asarray(_se[:_STRATEGY_EMBEDDING_DIM], dtype=np.float64),
-                            _raw.get("reasoning", "")[:160])
 
-                _llm_future = _llm_executor.submit(_async_llm_call, _hun_diag)
+                    # ★ v44 热插拔! executor 线程直接改共享 gating 的 w/b/pressure
+                    _gating_hot = False
+                    try:
+                        _w = _raw.get("gate_w")
+                        if isinstance(_w, list) and len(_w) >= 4:
+                            _shared_gating.w = np.asarray(_w[:4], dtype=np.float64)
+                            _gating_hot = True
+                        _b = _raw.get("gate_b")
+                        if _b is not None and not isinstance(_b, (list, dict)):
+                            _shared_gating.b = float(_b)
+                            _gating_hot = True
+                        _p = _raw.get("pressure_level")
+                        if _p is not None and not isinstance(_p, (list, dict)):
+                            _shared_gating.pressure_level = float(_p)
+                            _gating_hot = True
+                    except Exception:
+                        _gating_hot = False
+
+                    return {
+                        "theta_raw": np.asarray(_se[:_STRATEGY_EMBEDDING_DIM], dtype=np.float64),
+                        "reasoning": _raw.get("reasoning", "")[:160],
+                        "gating_hot": _gating_hot,
+                        "llm_elapsed": _llm_elapsed,
+                    }
+
+                _llm_future = _llm_executor.submit(_async_llm_call_v44, _hun_diag, _live_gating)
+                llm_reasoning += "[fallback LLM submitted]"
             except Exception:
                 _llm_future = None
-                llm_reasoning = "[LLM launch failed → fallback heuristic]"
+                llm_reasoning += "[LLM launch failed → heuristic]"
 
-        # ★ 主线程: MG + tabu (和 executor 里的 LLM 并行! 主线程不阻塞 LLM)
-        mg_result = _marginal_greedy(P, v, max_passes=10, init=hun)  # ★ v41: Hun 起点注入
+        # ── 4. MG (主线程, 20ms) ──
+        mg_result = _marginal_greedy(P, v, max_passes=10, init=hun)
 
-        # ── 3. 等 LLM fallback 结果 ──
-        # ★ 给足等待时间让 LLM 真实跑完 (默认 2.5s, 略大于 fallback budget 2s)
-        # 此时主线程已完成 MG (几十 ms) + 开始 tabu, LLM 和 tabu 并行.
-        # 赛题合规: 同一时刻 executor max_workers=1 + llm_client socket timeout 硬中断
-        # → prefetch 超时释放 worker 后 fallback 才开始 → 串行, 无双并发 LLM.
-        if theta_raw is None and _llm_future is not None:
-            _t_llm_start = time.perf_counter()
-            try:
-                _theta_raw, _llm_reasoning = _llm_future.result(timeout=_cfg_consume_timeout())
-                theta_raw = _theta_raw
-                llm_reasoning = (f"[LLM hit] "
-                                 f"(fallback {time.perf_counter() - _t_llm_start:.3f}s) "
-                                 f"{_llm_reasoning[:120]}")
-            except FutureTimeout:
-                llm_reasoning = (f"[LLM timeout {_cfg_consume_timeout():.1f}s "
-                                 f"→ fallback heuristic]")
-            except Exception as _e:
-                llm_reasoning = f"[LLM error {type(_e).__name__}: {str(_e)[:60]} → fallback]"
-            # executor 保持全局不 shutdown, 留给下一个 scene 复用
+        # ★ v44 关键改动: 先跑 tabu! 不等 LLM!
+        # prefetch 命中 → LLM 已跑完 + 共享 gating 被热插拔完 → tabu 直接用真实门控 → 0ms wait
+        # fallback      → executor 同时跑 LLM, 主线程 tabu 用启发式初始 gating → 80ms
+        _tabu1_dl = time.perf_counter() + 0.08
+        result, _tscore, _ = _tabu_search(
+            mg_result, P, v, _tabu1_dl,
+            gating=_live_gating,  # ★ 共享 gating! 如果 executor 线程热插拔了, 每步 tabu 都能读到新值
+            stall_limit=200,
+        )
+        _tabu1_elapsed = time.perf_counter() - _tabu1_dl
 
+        # ── 5. poll executor: 如果 LLM 还没回, 等它回 → executor 已经热插拔 gating → 再跑一段 tabu ──
+        if _llm_future is not None:
+            _wait_budget = _cfg_consume_timeout() - _tabu1_elapsed  # prefetch 命中时 _llm_future=None, 跳过
+            if _wait_budget > 0 and not _llm_future.done():
+                _t_poll0 = time.perf_counter()
+                try:
+                    _fb = _llm_future.result(timeout=_wait_budget)  # dict
+                    _wait_actual = time.perf_counter() - _t_poll0
+                    if theta_raw is None:
+                        theta_raw = _fb["theta_raw"]
+                    _llm_el = _fb.get("llm_elapsed", 0.0)
+                    llm_reasoning = (
+                        f"[LLM hit after tabu] executor {_llm_el:.3f}s"
+                        f" + wait {_wait_actual:.3f}s, gating_hot={_fb.get('gating_hot')}"
+                        f" | {_fb.get('reasoning', '')[:80]}"
+                    )
+
+                    # ★ executor 已经热插拔 _live_gating! 主线程再跑一段 tabu!
+                    # executor 线程在 LLM 返回时修改了 _live_gating.w/.b/.pressure_level
+                    # Python GIL 保证属性绑定原子性 → 主线程现在读到的是新值
+                    if _fb.get("gating_hot"):
+                        # tabu1 用启发式 gating → tabu2 用 LLM 热插拔后的 gating
+                        _tabu2_avail = _wait_budget - _wait_actual - 0.01  # 留 10ms 给后续 baseline
+                        if _tabu2_avail > 0.01:
+                            _tabu2_dl = time.perf_counter() + min(0.08, _tabu2_avail)
+                            result2, _tscore2, _ = _tabu_search(
+                                result, P, v, _tabu2_dl,
+                                gating=_live_gating,  # ★ LLM 热插拔后的 gating!
+                                stall_limit=200,
+                            )
+                            if _tscore2 > _tscore + 1e-9:
+                                result, _tscore = result2, _tscore2
+                                llm_reasoning += " | gating-hot tabu improved"
+                            else:
+                                llm_reasoning += " | gating-hot tabu no-improve"
+                except FutureTimeout:
+                    llm_reasoning = (
+                        f"[LLM timeout {_cfg_consume_timeout():.1f}s after tabu"
+                        f" → heuristic tabu only, no LLM on result]"
+                    )
+                except Exception as _e:
+                    llm_reasoning = f"[LLM error {type(_e).__name__} → heuristic]"
+
+        # ── 6. 兜底: 如果还是没拿到 theta_raw, 给默认值 ──
         if theta_raw is None:
             theta_raw = _default_theta(P, v)
             if not llm_reasoning:
-                llm_reasoning = "[no LLM → heuristic]"
+                llm_reasoning = "[no LLM → heuristic theta]"
         theta = _theta_params(theta_raw)
 
-        # ── 极速 search ──
-        # ★ v29: tabu budget 0.05s 实测毁伤已饱和; v36b 链式 tabu 实测不值, 回退单 tabu
-        _dl_tabu = time.perf_counter() + 0.08
-        result, _tscore, _ = _tabu_search(
-            mg_result, P, v, _dl_tabu,
-            tenure=theta["tabu_tenure"],
-            stall_limit=200,
-        )
-        _dl_lns = time.perf_counter() + 0.001  # v35: LNS 预算 1ms → 立即跳过 (LNS 实测降级风险大)
-        result, _tscore = _lns_post_opt(
-            P, v, result, _tscore, _dl_lns,
-        )
+        # ── 7. LNS + 保险 (不变) ──
+        _dl_lns = time.perf_counter() + 0.001
+        result, _tscore = _lns_post_opt(P, v, result, _tscore, _dl_lns)
 
-        # ★ 压力测试修复 (C2_v大动态): tabu 增量分数在 survival 反复除乘下漂移,
-        #   v 动态范围极端 (1e-6~1e6) 时漂移达 -0.03%, rethink 结果可能差于起点 MG!
-        # 修复: 用精确 _destroyed_value 重算 tabu 结果, 并把 mg_result 纳入保险对比
-        # 成本: 2 次 bincount O(R) ≈ 0.2ms, 换取 "rethink ≥ norethink" 硬保证
         _true_score = _destroyed_value(result, P, v)
         _mg_score = _destroyed_value(mg_result, P, v)
         if _mg_score > _true_score + 1e-9:

@@ -1351,6 +1351,28 @@ def _build_pruned_space(P, v, eta=0.01, min_cols=3):
     return prune_mask
 
 
+def _ub_gap(result, P, v):
+    """★ v52b 理论上界 gap — 赛题结构: 列可分解毁伤 → UB = Σ_j v_j(1-∏_i(1-P_ij)) 精确可算。
+
+    解距数学最优的接近度 = (UB - score)/UB, 是评审可验证的硬证据 (官方 Q&A 问题1)。
+    返回 (gap, score, ub); 异常时 (None, None, None)。
+    """
+    try:
+        _P = np.asarray(P, dtype=np.float64)
+        _v = np.asarray(v, dtype=np.float64)
+        ub = float((_v * (1.0 - np.prod(1.0 - _P, axis=0))).sum())
+        surv = np.ones(_P.shape[1], dtype=np.float64)
+        for i, j in enumerate(result):
+            jj = int(j)
+            if 0 <= jj < _P.shape[1]:
+                surv[jj] *= (1.0 - min(_P[i, jj], 1.0 - _EPS))
+        score = float((_v * (1.0 - surv)).sum())
+        gap = (ub - score) / ub if ub > 1e-12 else 0.0
+        return gap, score, ub
+    except Exception:
+        return None, None, None
+
+
 def _baseline_assignment(P, v, seconds=None, hun=None):
     """Fast deterministic baseline: Hungarian + multi-order greedy + short tabu.
 
@@ -2371,6 +2393,11 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             total += n_moves
         return total
 
+    # ★ v52b 理论上界: UB = Σ_j v_j·(1-∏_i(1-P_ij)) — 列可分解毁伤的精确数学上界,
+    #   供 gap early-stop 使用 (解逼近上界 → 继续搜索纯空转 → 提前 break 省时间分)
+    _ub = float((np.asarray(v, dtype=np.float64)
+                 * (1.0 - np.prod(1.0 - np.asarray(P, dtype=np.float64), axis=0))).sum())
+
     while it < max_iter and time.perf_counter() < deadline:
         it += 1
         use_focus = (focus_rows is not None and focus_cols is not None
@@ -2537,6 +2564,10 @@ def _tabu_search(result, P, v, deadline, tenure=15, stall_limit=400, max_iter=50
             best_score = cur_score
             stall = 0
             best_stable_since = time.perf_counter()  # reset on improvement
+            # ★ v52b gap early-stop: 解已逼近数学上界 → 继续搜索纯空转,
+            #   break 省下的 deadline 直接变成时间分 (输出时刻越早分越高)
+            if _ub > 1e-12 and (_ub - best_score) / _ub < 0.02:
+                break
         else:
             stall += 1
             # ★ v25.14: LLM/Bridge pressure 驱动 glue_flip — 智能跨 basin 跳出!
@@ -4879,10 +4910,19 @@ def process(scene, mode):
 
     if ctx:
         try:
+            # ★ v52b: 理论上界 gap — 解距数学最优的接近度, 评审硬证据 (官方 Q&A 问题1)
+            _ub_gap_val = None
+            try:
+                _gap_res = _ub_gap(result, P, v)
+                if _gap_res[0] is not None:
+                    _ub_gap_val = float(_gap_res[0])
+            except Exception:
+                _ub_gap_val = None
             # ★ v48 P0 fix: llm_reasoning 之前从未落盘 → 审查根本看不到 LLM 内容 (违反纪律1)!
             # 现在统一写入 audit log: 完整 reasoning + gate 参数 + sim 分数 + warm-start 决策.
             if llm_reasoning:
-                ctx.log.info("llm_audit", phase="llm", reasoning=llm_reasoning, mode=mode)
+                ctx.log.info("llm_audit", phase="llm", reasoning=llm_reasoning, mode=mode,
+                             ub_gap=_ub_gap_val)
             if rounds:
                 for entry in rounds:                   # audit trail for reviewers
                     ctx.log.info("reflection_round", **entry)

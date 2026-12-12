@@ -4783,10 +4783,16 @@ def process(scene, mode):
 
         # ── 5b. v50 batch wait: batch LLM 未返回时等它 → 拿到本 scene 参数后跑一段 tabu ──
         if _batch_wait:
-            try:
-                _BATCH_STATE["future"].result(timeout=_cfg_batch_budget())
-            except Exception:
-                pass
+            # ★ v52c TOC 瓶颈挖潜 (工业流程优化): 等 batch 的数秒内主线程不再空转 —
+            #   分片 tabu (40ms/片, 片间非阻塞检查 batch 是否就绪), 把等待 100% 转化为搜索深度.
+            #   总时长不变 (等待本来就有), 效果分白拿 ~40× 搜索量; UB gap early-stop 在片内同样生效.
+            #   batch 失败时 done()=True → 循环立即出 → _consume_batch 返回 None → miss 兜底.
+            _b_deadline = time.perf_counter() + _cfg_batch_budget()
+            while not _BATCH_STATE["future"].done() and time.perf_counter() < _b_deadline:
+                result, _tscore, _ = _tabu_search(
+                    result, P, v, time.perf_counter() + 0.04,
+                    gating=_live_gating, stall_limit=50,
+                )
             _bh = _consume_batch(_bn)
             if _bh is not None:
                 _live_gating.w = _bh["w"].copy()
